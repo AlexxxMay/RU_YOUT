@@ -1,0 +1,51 @@
+import Foundation
+
+/// Настройки приложения, хранимые в UserDefaults.
+struct AppSettings: Equatable {
+    var strategyID: String = "auto"
+    var customArgs: String = ""
+    var proxyPort: Int = 2080
+    var configureSystemProxy: Bool = true
+    var launchAtLogin: Bool = false
+    var autoConnect: Bool = false
+
+    static func load() -> AppSettings {
+        let d = UserDefaults.standard
+        var s = AppSettings()
+        if let id = d.string(forKey: Keys.strategyID), !id.isEmpty {
+            s.strategyID = id
+        }
+        if let args = d.string(forKey: Keys.customArgs) {
+            s.customArgs = args
+        }
+        let port = d.integer(forKey: Keys.proxyPort)
+        if port > 0 && port < 65536 {
+            s.proxyPort = port
+        }
+        if d.object(forKey: Keys.configureSystemProxy) != nil {
+            s.configureSystemProxy = d.bool(forKey: Keys.configureSystemProxy)
+        }
+        s.launchAtLogin = d.bool(forKey: Keys.launchAtLogin)
+        s.autoConnect = d.bool(forKey: Keys.autoConnect)
+        return s
+    }
+
+    func save() {
+        let d = UserDefaults.standard
+        d.set(strategyID, forKey: Keys.strategyID)
+        d.set(customArgs, forKey: Keys.customArgs)
+        d.set(proxyPort, forKey: Keys.proxyPort)
+        d.set(configureSystemProxy, forKey: Keys.configureSystemProxy)
+        d.set(launchAtLogin, forKey: Keys.launchAtLogin)
+        d.set(autoConnect, forKey: Keys.autoConnect)
+    }
+
+    private enum Keys {
+        static let strategyID = "strategyID"
+        static let customArgs = "customArgs"
+        static let proxyPort = "proxyPort"
+        static let configureSystemProxy = "configureSystemProxy"
+        static let launchAtLogin = "launchAtLogin"
+        static let autoConnect = "autoConnect"
+    }
+}
