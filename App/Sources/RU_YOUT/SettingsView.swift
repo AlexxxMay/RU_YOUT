@@ -123,7 +123,7 @@ struct SettingsView: View {
                 .frame(height: 72)
                 .border(Color.secondary.opacity(0.35))
 
-            Text("Изменение аргументов переключает стратегию на «Пользовательская». Просмотреть лог движка можно в терминале, запустив приложение из командной строки.")
+            Text("Изменение аргументов переключает стратегию на «Пользовательская». Значения с пробелами указывайте в кавычках: --hosts ':youtube.com googlevideo.com'.")
                 .font(.system(size: 10))
                 .foregroundColor(.secondary.opacity(0.8))
                 .fixedSize(horizontal: false, vertical: true)
@@ -144,7 +144,7 @@ struct SettingsView: View {
 
     private var infoSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("RU_YOUT 0.0.1")
+            Text("RU_YOUT 0.0.2")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.secondary)
             Text("Обход глубокой инспекции пакетов (DPI). Движок: ByeDPI (MIT), адаптирован для macOS.")
