@@ -14,7 +14,7 @@ if [ ! -d "$APP" ]; then
 fi
 
 mkdir -p dist
-rm -f dist/RU_YOUT-*.zip dist/RU_YOUT-*.dmg
+rm -f dist/RU_YOUT-*.zip dist/RU_YOUT-*.dmg dist/RU_YOUT-*.sha256
 
 ZIP="dist/RU_YOUT-${VERSION}-macos-universal.zip"
 DMG="dist/RU_YOUT-${VERSION}-macos-universal.dmg"
@@ -77,9 +77,12 @@ if [ "$DMG_OK" -ne 1 ]; then
 fi
 
 echo "==> Контрольные суммы SHA256"
+# Записываем имена без пути: файл .sha256 лежит рядом с архивом и
+# проверяется командой `shasum -a 256 -c <файл>.sha256` в любой папке.
 for f in "$ZIP" "$DMG"; do
-    shasum -a 256 "$f" > "$f.sha256"
-    cat "$f.sha256"
+    base="$(basename "$f")"
+    ( cd dist && shasum -a 256 "$base" > "$base.sha256" )
+    cat "dist/$base.sha256"
 done
 
 ls -la dist
