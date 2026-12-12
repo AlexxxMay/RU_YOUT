@@ -5,7 +5,7 @@ struct ContentView: View {
     @EnvironmentObject var app: AppState
     @State private var showSettings = false
 
-    private let version = "0.0.2"
+    private let version = "0.0.3"
 
     var body: some View {
         ZStack {

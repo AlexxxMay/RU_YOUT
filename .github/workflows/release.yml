@@ -56,24 +56,61 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          path: dist
           pattern: dist-*
-          merge-multiple: true
+          path: artifacts
+
+      - name: Select and verify artifacts
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          SRC=""
+          # Приоритет пулов: берём первую целую сборку (без слияния одноимённых
+          # файлов из разных артефактов — оно портило файлы)
+          for runner in macos-15-intel macos-26-intel macos-15 macos-26; do
+            d="artifacts/dist-$runner"
+            if [ -f "$d/RU_YOUT-$VERSION-macos-universal.dmg" ] && \
+               [ -f "$d/RU_YOUT-$VERSION-macos-universal.zip" ]; then
+              SRC="$d"
+              break
+            fi
+          done
+          if [ -z "$SRC" ]; then
+            echo "ОШИБКА: ни один macOS-раннер не создал архивы" >&2
+            find artifacts -type f | head -50 || true
+            exit 1
+          fi
+          echo "Используется сборка: $SRC"
+          # Проверка контрольных сумм (файлы созданы на сборочном раннере)
+          (cd "$SRC" && shasum -a 256 -c ./*.sha256)
+          mkdir -p out
+          cp "$SRC"/RU_YOUT-*.zip "$SRC"/RU_YOUT-*.dmg "$SRC"/RU_YOUT-*.sha256 out/
+          echo "Контрольные суммы:"
+          cat out/*.sha256
+          # Публикуем контрольные суммы в заметках релиза
+          {
+            echo
+            echo "---"
+            echo
+            echo "### SHA256"
+            echo '```'
+            cat "$SRC"/RU_YOUT-*.sha256
+            echo '```'
+          } >> RELEASE_NOTES.md
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ls -la dist/ || true
           shopt -s nullglob
-          FILES=(dist/RU_YOUT-*.zip dist/RU_YOUT-*.dmg)
+          FILES=(out/RU_YOUT-*.zip out/RU_YOUT-*.dmg out/RU_YOUT-*.sha256)
           if [ ${#FILES[@]} -eq 0 ]; then
             echo "ОШИБКА: сборка не создала архивов — релиз не выпущен" >&2
             exit 1
           fi
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${FILES[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
           else
             gh release create "$GITHUB_REF_NAME" "${FILES[@]}" \
               --title "RU_YOUT ${GITHUB_REF_NAME#v}" \

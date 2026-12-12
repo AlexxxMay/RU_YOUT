@@ -61,7 +61,7 @@ enum StrategyCatalog {
             subtitle: "Длинные цепочки разбиения из конфигураций сообщества 2026",
             args: prologue +
                 " --disorder 1 --split 1+s --disorder 3+s --split 6+s --oob 9+s" +
-                " --split 12+s --split 15+s --split 20+s --tlsrec 1+s" +
+                " --split 12+s --split 15+s --split 20+s --tlsrec 1+s --tlsrec 25+s" +
                 " --auto=t,r,s --auto-mode=o,s" +
                 " --split 1+s --oob 3+s --split 6+s --split 9+s --split 12+s --disoob 15+s --tlsrec 3+s" +
                 " --auto=t,s --auto-mode=o,s" +
@@ -107,7 +107,7 @@ enum StrategyCatalog {
                 " --disoob 12+s --tlsrec 1+s --tlsrec 3+s --tlsminor 1" +
                 " --auto=t,r,s --auto-mode=o,s" +
                 " --disorder 1 --split 1+s --split 3+s --oob 6+s --split 9+s" +
-                " --split 12+s --disoob 15+s --tlsrec 1+s" +
+                " --split 12+s --disoob 15+s --tlsrec 1+s --tlsrec 25+s" +
                 " --auto=t,s --auto-mode=o,s" +
                 " --split 1+s --oob 2+s --split 6+s --disorder 9+s --tlsrec 3+s"
         ),
@@ -132,6 +132,11 @@ enum StrategyCatalog {
             "-i", "http://127.0.0.1",
             "-p", String(settings.proxyPort),
         ]
+        if settings.ipv4Only {
+            // Только IPv4: частый рецепт для проблем с загрузкой видео,
+            // когда часть трафика уходит по IPv6 мимо обхода.
+            args.append("-X")
+        }
         args.append(contentsOf: splitArguments(line))
         return args
     }

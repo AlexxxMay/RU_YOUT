@@ -22,6 +22,7 @@ final class AppState: ObservableObject {
 
     private enum Keys {
         static let engineWasOn = "engineWasOn"
+        static let dnsWasSet = "dnsWasSet"
     }
 
     init() {
@@ -32,11 +33,13 @@ final class AppState: ObservableObject {
     func onAppear() {
         let wasOn = UserDefaults.standard.bool(forKey: Keys.engineWasOn)
         if wasOn {
-            // Прошлый сеанс не был корректно завершён — сбрасываем прокси без пароля.
-            if ProxyConfigurator.disable() {
+            // Прошлый сеанс не был корректно завершён — сбрасываем сеть без пароля.
+            let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
+            if ProxyConfigurator.disable(restoreDNS: restoreDNS) {
                 UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
+                UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
             } else {
-                warningMessage = "Системный прокси не был сброшен после прошлого сеанса. Включите и выключите RU_YOUT ещё раз."
+                warningMessage = "Сетевые настройки не были сброшены после прошлого сеанса. Включите и выключите RU_YOUT ещё раз."
             }
         }
         if settings.autoConnect && engineState == .off {
@@ -90,14 +93,16 @@ final class AppState: ObservableObject {
             }
 
             if settings.configureSystemProxy {
-                DispatchQueue.main.async { self.statusMessage = "Настройка системного прокси…" }
-                if !ProxyConfigurator.enable(port: settings.proxyPort) {
+                DispatchQueue.main.async { self.statusMessage = "Настройка сети (прокси и DNS)…" }
+                if !ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode) {
                     self.engine.stop()
-                    self.finishStart(error: "Не удалось настроить системный прокси (требуется пароль администратора)")
+                    self.finishStart(error: "Не удалось настроить сеть (требуется пароль администратора)")
                     return
                 }
                 self.proxyConfigured = true
+                let dnsChanged = !ProxyConfigurator.dnsServers(mode: settings.dnsMode).isEmpty
                 UserDefaults.standard.set(true, forKey: Keys.engineWasOn)
+                UserDefaults.standard.set(dnsChanged, forKey: Keys.dnsWasSet)
             }
 
             DispatchQueue.main.async { self.statusMessage = "Проверка соединения…" }
@@ -134,9 +139,11 @@ final class AppState: ObservableObject {
             guard let self = self else { return }
             self.engine.stop()
             if self.proxyConfigured {
-                _ = ProxyConfigurator.disable()
+                let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
+                _ = ProxyConfigurator.disable(restoreDNS: restoreDNS)
                 self.proxyConfigured = false
                 UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
+                UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
             }
             DispatchQueue.main.async {
                 self.engineState = .off
@@ -149,9 +156,11 @@ final class AppState: ObservableObject {
     func shutdownForQuit() {
         engine.stop()
         if proxyConfigured {
-            _ = ProxyConfigurator.disable()
+            let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
+            _ = ProxyConfigurator.disable(restoreDNS: restoreDNS)
             proxyConfigured = false
             UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
+            UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
         }
     }
 

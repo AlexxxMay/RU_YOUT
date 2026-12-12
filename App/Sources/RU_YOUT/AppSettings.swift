@@ -8,6 +8,10 @@ struct AppSettings: Equatable {
     var configureSystemProxy: Bool = true
     var launchAtLogin: Bool = false
     var autoConnect: Bool = false
+    /// DNS-серверы: "off" (не менять), "cloudflare", "google", "yandex".
+    var dnsMode: String = "cloudflare"
+    /// Принудительно IPv4 (для движка: --no-ipv6).
+    var ipv4Only: Bool = true
 
     static func load() -> AppSettings {
         let d = UserDefaults.standard
@@ -27,6 +31,12 @@ struct AppSettings: Equatable {
         }
         s.launchAtLogin = d.bool(forKey: Keys.launchAtLogin)
         s.autoConnect = d.bool(forKey: Keys.autoConnect)
+        if let dns = d.string(forKey: Keys.dnsMode), !dns.isEmpty {
+            s.dnsMode = dns
+        }
+        if d.object(forKey: Keys.ipv4Only) != nil {
+            s.ipv4Only = d.bool(forKey: Keys.ipv4Only)
+        }
         return s
     }
 
@@ -38,6 +48,8 @@ struct AppSettings: Equatable {
         d.set(configureSystemProxy, forKey: Keys.configureSystemProxy)
         d.set(launchAtLogin, forKey: Keys.launchAtLogin)
         d.set(autoConnect, forKey: Keys.autoConnect)
+        d.set(dnsMode, forKey: Keys.dnsMode)
+        d.set(ipv4Only, forKey: Keys.ipv4Only)
     }
 
     private enum Keys {
@@ -47,5 +59,7 @@ struct AppSettings: Equatable {
         static let configureSystemProxy = "configureSystemProxy"
         static let launchAtLogin = "launchAtLogin"
         static let autoConnect = "autoConnect"
+        static let dnsMode = "dnsMode"
+        static let ipv4Only = "ipv4Only"
     }
 }

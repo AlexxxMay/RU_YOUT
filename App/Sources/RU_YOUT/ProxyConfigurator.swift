@@ -1,12 +1,26 @@
 import Foundation
 
-/// Настройка системного прокси macOS через networksetup.
+/// Настройка системного прокси и DNS macOS через networksetup.
 ///
 /// Сначала команда выполняется от текущего пользователя; если macOS требует
 /// права администратора — используется запрос пароля через AppleScript.
 enum ProxyConfigurator {
 
     static let networksetupPath = "/usr/sbin/networksetup"
+
+    /// Список DNS-серверов по режиму. Пустой массив — не менять DNS.
+    static func dnsServers(mode: String) -> [String] {
+        switch mode {
+        case "cloudflare":
+            return ["1.1.1.1", "1.0.0.1"]
+        case "google":
+            return ["8.8.8.8", "8.8.4.4"]
+        case "yandex":
+            return ["77.88.8.8", "77.88.8.1"]
+        default:
+            return []
+        }
+    }
 
     /// Список сетевых сервисов (Wi-Fi, Ethernet и т.д.).
     static func listServices() -> [String] {
@@ -36,10 +50,12 @@ enum ProxyConfigurator {
             .filter { !$0.isEmpty }
     }
 
-    /// Включает системный прокси (HTTP, HTTPS, SOCKS) на 127.0.0.1:port.
-    static func enable(port: Int) -> Bool {
+    /// Включает системный прокси (HTTP, HTTPS, SOCKS) на 127.0.0.1:port
+    /// и (по режиму) настраивает DNS-серверы.
+    static func enable(port: Int, dnsMode: String) -> Bool {
         let services = listServices()
         guard !services.isEmpty else { return false }
+        let dns = dnsServers(mode: dnsMode)
         var commands: [String] = []
         for svc in services {
             let name = shellQuote(svc)
@@ -50,12 +66,17 @@ enum ProxyConfigurator {
             commands.append("\(networksetupPath) -setwebproxystate \(name) on")
             commands.append("\(networksetupPath) -setsecurewebproxystate \(name) on")
             commands.append("\(networksetupPath) -setsocksfirewallproxystate \(name) on")
+            if !dns.isEmpty {
+                let list = dns.map(shellQuote).joined(separator: " ")
+                commands.append("\(networksetupPath) -setdnsservers \(name) \(list)")
+            }
         }
         return run(commands.joined(separator: "\n"))
     }
 
-    /// Выключает системный прокси.
-    static func disable() -> Bool {
+    /// Выключает системный прокси и (опционально) возвращает DNS на
+    /// автоматическое получение.
+    static func disable(restoreDNS: Bool = true) -> Bool {
         let services = listServices()
         guard !services.isEmpty else { return false }
         var commands: [String] = []
@@ -64,6 +85,9 @@ enum ProxyConfigurator {
             commands.append("\(networksetupPath) -setwebproxystate \(name) off")
             commands.append("\(networksetupPath) -setsecurewebproxystate \(name) off")
             commands.append("\(networksetupPath) -setsocksfirewallproxystate \(name) off")
+            if restoreDNS {
+                commands.append("\(networksetupPath) -setdnsservers \(name) Empty")
+            }
         }
         return run(commands.joined(separator: "\n"))
     }

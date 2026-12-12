@@ -95,6 +95,35 @@ struct SettingsView: View {
                 }
             }
 
+            Toggle(isOn: $settings.ipv4Only) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Только IPv4")
+                        .font(.system(size: 13))
+                    Text("Часто помогает, когда видео не грузятся по IPv6")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary.opacity(0.8))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text("DNS-серверы")
+                        .font(.system(size: 13))
+                    Spacer()
+                    Picker("", selection: $settings.dnsMode) {
+                        Text("Не менять").tag("off")
+                        Text("Cloudflare 1.1.1.1").tag("cloudflare")
+                        Text("Google 8.8.8.8").tag("google")
+                        Text("Яндекс 77.88.8.8").tag("yandex")
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
+                }
+                Text("Помогает, если провайдер подменяет адреса серверов видео")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary.opacity(0.8))
+            }
+
             Toggle(isOn: $settings.autoConnect) {
                 Text("Автоматически подключаться при запуске")
                     .font(.system(size: 13))
@@ -144,7 +173,7 @@ struct SettingsView: View {
 
     private var infoSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("RU_YOUT 0.0.2")
+            Text("RU_YOUT 0.0.3")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.secondary)
             Text("Обход глубокой инспекции пакетов (DPI). Движок: ByeDPI (MIT), адаптирован для macOS.")

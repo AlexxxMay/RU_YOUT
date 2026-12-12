@@ -76,4 +76,10 @@ if [ "$DMG_OK" -ne 1 ]; then
     exit 1
 fi
 
+echo "==> Контрольные суммы SHA256"
+for f in "$ZIP" "$DMG"; do
+    shasum -a 256 "$f" > "$f.sha256"
+    cat "$f.sha256"
+done
+
 ls -la dist
