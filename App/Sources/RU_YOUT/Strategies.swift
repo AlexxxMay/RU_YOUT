@@ -56,6 +56,17 @@ enum StrategyCatalog {
                 " --split 1+s --disoob 3+s --split 6+s --oob 9+s --split 12+s --tlsrec 1+s"
         ),
         Strategy(
+            id: "mts",
+            title: "МТС (домашний)",
+            subtitle: "Для домашнего МТС/МГТС: агрессивные OOB-цепочки и разделение TLS-записей",
+            args: prologue +
+                " --oob 1+s --disoob 2+s --oob 3+s --disorder 5+s --split 8+s --tlsrec 1+s --tlsrec 3+s" +
+                " --auto=t,r,s --auto-mode=o,s" +
+                " --disoob 1+s --split 1+s --oob 3+s --split 6+s --disoob 9+s --tlsrec 1+s" +
+                " --auto=t,s --auto-mode=o,s" +
+                " --oob 2+s --disorder 1+s --split 3+s --oob 6+s --disoob 12+s --tlsrec 25+s --tlsminor 1"
+        ),
+        Strategy(
             id: "tspu",
             title: "ТСПУ (глубокая фрагментация)",
             subtitle: "Длинные цепочки разбиения из конфигураций сообщества 2026",

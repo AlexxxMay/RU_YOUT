@@ -24,12 +24,18 @@ final class DNSServer {
     private var generation = 0
     private let lock = NSLock()
 
+    /// Цепочка DoH-провайдеров: выбранный пользователем и запасные —
+    /// если провайдер (например, МТС) блокирует доступ к одному DoH-сервису,
+    /// запросы уходят следующему.
+    private var upstreams: [URL] = []
+    private var preferredIndex = 0
+
     private let session: URLSession
 
     private init() {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 5
-        cfg.timeoutIntervalForResource = 8
+        cfg.timeoutIntervalForRequest = 3
+        cfg.timeoutIntervalForResource = 6
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: cfg)
     }
@@ -37,12 +43,15 @@ final class DNSServer {
     // MARK: - Запуск и остановка
 
     /// Запускает UDP- и TCP-слушатели на 127.0.0.1:5300.
-    func start(dohURL: URL) {
+    /// `fallbacks` — запасные DoH-провайдеры на случай блокировки основного.
+    func start(dohURL: URL, fallbacks: [URL] = []) {
         lock.lock()
         defer { lock.unlock() }
         stopLocked()
         generation += 1
         let gen = generation
+        upstreams = [dohURL] + fallbacks.filter { $0 != dohURL }
+        preferredIndex = 0
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -218,7 +227,28 @@ final class DNSServer {
 
     // MARK: - Пересылка через DoH
 
+    /// Пересылает запрос выбранному DoH-провайдеру; при неудаче — запасным.
+    /// Удавшийся провайдер запоминается и опрашивается первым.
     private func exchange(_ query: Data, url: URL) -> Data {
+        lock.lock()
+        var chain = upstreams
+        if chain.isEmpty { chain = [url] }
+        let pref = chain.isEmpty ? 0 : min(preferredIndex, chain.count - 1)
+        lock.unlock()
+        let order = Array(chain[pref...]) + Array(chain[..<pref])
+        for u in order {
+            if let answer = dohQuery(query, to: u) {
+                lock.lock()
+                if let idx = upstreams.firstIndex(of: u) { preferredIndex = idx }
+                lock.unlock()
+                return answer
+            }
+        }
+        // Ни один провайдер не ответил — SERVFAIL, чтобы резолвер не ждал.
+        return DNSServer.servfail(for: query)
+    }
+
+    private func dohQuery(_ query: Data, to url: URL) -> Data? {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/dns-message", forHTTPHeaderField: "Content-Type")
@@ -234,9 +264,8 @@ final class DNSServer {
             }
             sem.signal()
         }.resume()
-        _ = sem.wait(timeout: .now() + 6)
-        // Ответ не получен — отвечаем SERVFAIL, чтобы резолвер не ждал долго.
-        return result ?? DNSServer.servfail(for: query)
+        _ = sem.wait(timeout: .now() + 4)
+        return result
     }
 
     /// SERVFAIL на основе запроса: QR=1, RCODE=2, нулевые счётчики ответов,

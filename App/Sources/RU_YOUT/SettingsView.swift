@@ -170,8 +170,13 @@ struct SettingsView: View {
                 .foregroundColor(.secondary.opacity(0.8))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onChange(of: settings.customArgs) { _ in
-            if settings.strategyID != "custom" {
+        .onChange(of: settings.customArgs) { newValue in
+            // «Пользовательская» — только при реальной правке аргументов.
+            // Обновление поля при выборе пресета (args == args пресета)
+            // правкой не считается — иначе выбор стратегии сразу превращался
+            // в «Пользовательскую».
+            if settings.strategyID != "custom",
+               newValue != StrategyCatalog.strategy(id: settings.strategyID).args {
                 settings.strategyID = "custom"
             }
         }
@@ -186,7 +191,7 @@ struct SettingsView: View {
 
     private var infoSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("RU_YOUT 0.0.4")
+            Text("RU_YOUT 0.0.5")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.secondary)
             Text("Обход глубокой инспекции пакетов (DPI). Движок: ByeDPI (MIT), адаптирован для macOS.")

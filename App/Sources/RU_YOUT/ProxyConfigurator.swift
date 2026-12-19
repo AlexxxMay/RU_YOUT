@@ -36,6 +36,15 @@ enum ProxyConfigurator {
         }
     }
 
+    /// Запасные DoH-эндпоинты: если провайдер блокирует выбранный DoH-сервис
+    /// (так делает, например, МТС), запросы уходят другим.
+    static func dohFallbackEndpoints(mode: String) -> [URL] {
+        let all = ["cloudflare", "google", "yandex"]
+        return all
+            .filter { $0 != mode }
+            .compactMap { dohEndpoint(mode: $0) }
+    }
+
     /// Домены, запросы к которым идут через локальный DoH-резолвер
     /// (файлы /etc/resolver/<домен>). Именно их подменяет провайдер.
     static let dohDomains = [

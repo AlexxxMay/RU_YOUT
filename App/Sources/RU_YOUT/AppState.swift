@@ -99,7 +99,10 @@ final class AppState: ObservableObject {
                 let useDoH = settings.dnsOverHTTPS
                     && !ProxyConfigurator.dnsServers(mode: settings.dnsMode).isEmpty
                 if useDoH, let dohURL = ProxyConfigurator.dohEndpoint(mode: settings.dnsMode) {
-                    DNSServer.shared.start(dohURL: dohURL)
+                    DNSServer.shared.start(
+                        dohURL: dohURL,
+                        fallbacks: ProxyConfigurator.dohFallbackEndpoints(mode: settings.dnsMode)
+                    )
                 }
                 if !ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode, doh: useDoH) {
                     DNSServer.shared.stop()
