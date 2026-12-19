@@ -22,6 +22,31 @@ enum ProxyConfigurator {
         }
     }
 
+    /// HTTPS-эндпоинт DNS-over-HTTPS по режиму (nil — DoH недоступен).
+    static func dohEndpoint(mode: String) -> URL? {
+        switch mode {
+        case "cloudflare":
+            return URL(string: "https://cloudflare-dns.com/dns-query")
+        case "google":
+            return URL(string: "https://dns.google/dns-query")
+        case "yandex":
+            return URL(string: "https://common.dot.dns.yandex.net/dns-query")
+        default:
+            return nil
+        }
+    }
+
+    /// Домены, запросы к которым идут через локальный DoH-резолвер
+    /// (файлы /etc/resolver/<домен>). Именно их подменяет провайдер.
+    static let dohDomains = [
+        "google.com", "googleapis.com", "googlevideo.com", "googleusercontent.com",
+        "ggpht.com", "gstatic.com", "ytimg.com", "youtube.com",
+        "youtube-nocookie.com", "youtu.be",
+    ]
+
+    /// Маркер в файлах /etc/resolver: удаляются только наши файлы.
+    private static let dohMarker = "RU_YOUT-DOH"
+
     /// Список сетевых сервисов (Wi-Fi, Ethernet и т.д.).
     static func listServices() -> [String] {
         let p = Process()
@@ -50,9 +75,11 @@ enum ProxyConfigurator {
             .filter { !$0.isEmpty }
     }
 
-    /// Включает системный прокси (HTTP, HTTPS, SOCKS) на 127.0.0.1:port
-    /// и (по режиму) настраивает DNS-серверы.
-    static func enable(port: Int, dnsMode: String) -> Bool {
+    /// Включает системный прокси (HTTP, HTTPS, SOCKS) на 127.0.0.1:port,
+    /// (по режиму) настраивает DNS-серверы и, при doh=true, направляет
+    /// запросы к доменам Google/YouTube на локальный DoH-резолвер
+    /// (файлы /etc/resolver → 127.0.0.1:5300).
+    static func enable(port: Int, dnsMode: String, doh: Bool = false) -> Bool {
         let services = listServices()
         guard !services.isEmpty else { return false }
         let dns = dnsServers(mode: dnsMode)
@@ -71,11 +98,21 @@ enum ProxyConfigurator {
                 commands.append("\(networksetupPath) -setdnsservers \(name) \(list)")
             }
         }
+        if doh && !dns.isEmpty {
+            commands.append("mkdir -p /etc/resolver")
+            for d in dohDomains {
+                commands.append(
+                    "{ echo '# \(dohMarker)'; echo 'nameserver 127.0.0.1'; echo 'port \(DNSServer.listenPort)'; } > /etc/resolver/\(d)"
+                )
+            }
+            commands.append("dscacheutil -flushcache || true")
+            commands.append("killall -HUP mDNSResponder || true")
+        }
         return run(commands.joined(separator: "\n"))
     }
 
     /// Выключает системный прокси и (опционально) возвращает DNS на
-    /// автоматическое получение.
+    /// автоматическое получение, удаляя наши файлы /etc/resolver.
     static func disable(restoreDNS: Bool = true) -> Bool {
         let services = listServices()
         guard !services.isEmpty else { return false }
@@ -88,6 +125,15 @@ enum ProxyConfigurator {
             if restoreDNS {
                 commands.append("\(networksetupPath) -setdnsservers \(name) Empty")
             }
+        }
+        if restoreDNS {
+            for d in dohDomains {
+                commands.append(
+                    "if [ -f /etc/resolver/\(d) ] && grep -q '\(dohMarker)' /etc/resolver/\(d); then rm -f /etc/resolver/\(d); fi"
+                )
+            }
+            commands.append("dscacheutil -flushcache || true")
+            commands.append("killall -HUP mDNSResponder || true")
         }
         return run(commands.joined(separator: "\n"))
     }

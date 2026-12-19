@@ -94,7 +94,15 @@ final class AppState: ObservableObject {
 
             if settings.configureSystemProxy {
                 DispatchQueue.main.async { self.statusMessage = "Настройка сети (прокси и DNS)…" }
-                if !ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode) {
+                // Локальный DoH-резолвер: запросы к доменам Google/YouTube
+                // идут по HTTPS и не подменяются провайдером.
+                let useDoH = settings.dnsOverHTTPS
+                    && !ProxyConfigurator.dnsServers(mode: settings.dnsMode).isEmpty
+                if useDoH, let dohURL = ProxyConfigurator.dohEndpoint(mode: settings.dnsMode) {
+                    DNSServer.shared.start(dohURL: dohURL)
+                }
+                if !ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode, doh: useDoH) {
+                    DNSServer.shared.stop()
                     self.engine.stop()
                     self.finishStart(error: "Не удалось настроить сеть (требуется пароль администратора)")
                     return
@@ -119,6 +127,7 @@ final class AppState: ObservableObject {
     }
 
     private func finishStart(error: String) {
+        DNSServer.shared.stop()
         DispatchQueue.main.async {
             self.engineState = .off
             self.statusMessage = "Обход DPI выключен"
@@ -138,6 +147,7 @@ final class AppState: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             self.engine.stop()
+            DNSServer.shared.stop()
             if self.proxyConfigured {
                 let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
                 _ = ProxyConfigurator.disable(restoreDNS: restoreDNS)
@@ -155,6 +165,7 @@ final class AppState: ObservableObject {
     /// Аварийное выключение при завершении приложения.
     func shutdownForQuit() {
         engine.stop()
+        DNSServer.shared.stop()
         if proxyConfigured {
             let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
             _ = ProxyConfigurator.disable(restoreDNS: restoreDNS)

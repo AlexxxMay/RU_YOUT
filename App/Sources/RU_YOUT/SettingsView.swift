@@ -124,6 +124,19 @@ struct SettingsView: View {
                     .foregroundColor(.secondary.opacity(0.8))
             }
 
+            if settings.dnsMode != "off" {
+                Toggle(isOn: $settings.dnsOverHTTPS) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("DNS over HTTPS (защита от подмены)")
+                            .font(.system(size: 13))
+                        Text("Запросы идут по HTTPS — провайдер не подменит адреса. Помогает на домашнем интернете (МТС, Ростелеком)")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary.opacity(0.8))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
             Toggle(isOn: $settings.autoConnect) {
                 Text("Автоматически подключаться при запуске")
                     .font(.system(size: 13))
@@ -173,7 +186,7 @@ struct SettingsView: View {
 
     private var infoSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("RU_YOUT 0.0.3")
+            Text("RU_YOUT 0.0.4")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.secondary)
             Text("Обход глубокой инспекции пакетов (DPI). Движок: ByeDPI (MIT), адаптирован для macOS.")

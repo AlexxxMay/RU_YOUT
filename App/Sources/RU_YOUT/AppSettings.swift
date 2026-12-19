@@ -10,6 +10,9 @@ struct AppSettings: Equatable {
     var autoConnect: Bool = false
     /// DNS-серверы: "off" (не менять), "cloudflare", "google", "yandex".
     var dnsMode: String = "cloudflare"
+    /// DNS over HTTPS: запросы к DNS идут по HTTPS — провайдер не может
+    /// подменить ответы (лечит «нет подключения к интернету» на МТС/Ростелеком).
+    var dnsOverHTTPS: Bool = true
     /// Принудительно IPv4 (для движка: --no-ipv6).
     var ipv4Only: Bool = true
 
@@ -34,6 +37,9 @@ struct AppSettings: Equatable {
         if let dns = d.string(forKey: Keys.dnsMode), !dns.isEmpty {
             s.dnsMode = dns
         }
+        if d.object(forKey: Keys.dnsOverHTTPS) != nil {
+            s.dnsOverHTTPS = d.bool(forKey: Keys.dnsOverHTTPS)
+        }
         if d.object(forKey: Keys.ipv4Only) != nil {
             s.ipv4Only = d.bool(forKey: Keys.ipv4Only)
         }
@@ -49,6 +55,7 @@ struct AppSettings: Equatable {
         d.set(launchAtLogin, forKey: Keys.launchAtLogin)
         d.set(autoConnect, forKey: Keys.autoConnect)
         d.set(dnsMode, forKey: Keys.dnsMode)
+        d.set(dnsOverHTTPS, forKey: Keys.dnsOverHTTPS)
         d.set(ipv4Only, forKey: Keys.ipv4Only)
     }
 
@@ -60,6 +67,7 @@ struct AppSettings: Equatable {
         static let launchAtLogin = "launchAtLogin"
         static let autoConnect = "autoConnect"
         static let dnsMode = "dnsMode"
+        static let dnsOverHTTPS = "dnsOverHTTPS"
         static let ipv4Only = "ipv4Only"
     }
 }
