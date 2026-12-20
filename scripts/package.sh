@@ -23,6 +23,12 @@ echo "==> $ZIP"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
 echo "==> Проверка zip"
 unzip -t "$ZIP" >/dev/null
+ZIP_CHECK=$(mktemp -d)
+trap 'rm -rf "$ZIP_CHECK"' EXIT
+ditto -x -k "$ZIP" "$ZIP_CHECK"
+codesign --verify --deep --strict "$ZIP_CHECK/RU_YOUT.app"
+rm -rf "$ZIP_CHECK"
+trap - EXIT
 echo "    zip в порядке"
 
 # Каталог-заготовка: в образе будет сам .app и ярлык на «Программы»

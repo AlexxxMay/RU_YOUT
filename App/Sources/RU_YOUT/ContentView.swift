@@ -5,7 +5,7 @@ struct ContentView: View {
     @EnvironmentObject var app: AppState
     @State private var showSettings = false
 
-    private let version = "0.0.12"
+    private let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
 
     var body: some View {
         ZStack {

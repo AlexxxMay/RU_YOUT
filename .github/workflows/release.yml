@@ -42,9 +42,20 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           VERSION="${RELEASE_TAG#v}"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          swift test --package-path App
-          RU_YOUT_VERSION="$VERSION" ./scripts/build_app.sh
-          RU_YOUT_VERSION="$VERSION" ./scripts/package.sh
+          run_checked() {
+            if ! "$@" > "$RUNNER_TEMP/release-step.log" 2>&1; then
+              cat "$RUNNER_TEMP/release-step.log"
+              tail -30 "$RUNNER_TEMP/release-step.log" | while IFS= read -r line; do
+                printf '::error::%s\n' "$line"
+              done
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/release-step.log"
+          }
+          export RU_YOUT_VERSION="$VERSION"
+          run_checked swift test --package-path App
+          run_checked ./scripts/build_app.sh
+          run_checked ./scripts/package.sh
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -94,6 +105,13 @@ jobs:
             echo
             echo "---"
             echo
+            echo "### Проверенная сборка"
+            echo
+            echo "- Коммит: \`$GITHUB_SHA\`"
+            echo "- Раннер: \`${SRC#artifacts/dist-}\` ([журнал CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID))"
+            echo "- Проверены Swift-тесты, обе архитектуры, минимальная версия Mach-O, подпись распакованного приложения и монтирование DMG."
+            echo "- Воспроизведение YouTube в сети конкретного провайдера и запуск на Big Sur не проверялись."
+            echo
             echo "### SHA256"
             echo '```'
             cat "$SRC"/RU_YOUT-*.sha256
@@ -105,17 +123,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          FILES=(out/RU_YOUT-*.zip out/RU_YOUT-*.dmg out/RU_YOUT-*.sha256)
-          if [ ${#FILES[@]} -eq 0 ]; then
-            echo "ОШИБКА: сборка не создала архивов — релиз не выпущен" >&2
-            exit 1
-          fi
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --notes-file RELEASE_NOTES.md
-          else
-            gh release create "$RELEASE_TAG" "${FILES[@]}" \
-              --target "$GITHUB_SHA" --title "RU_YOUT ${RELEASE_TAG#v}" \
-              --notes-file RELEASE_NOTES.md
-          fi
+          BASE="RU_YOUT-${RELEASE_TAG#v}-macos-universal"
+          FILES=("out/$BASE.dmg" "out/$BASE.dmg.sha256" "out/$BASE.zip" "out/$BASE.zip.sha256")
+          gh release create "$RELEASE_TAG" "${FILES[@]}" --draft \
+            --target "$GITHUB_SHA" --title "RU_YOUT ${RELEASE_TAG#v}" \
+            --notes-file RELEASE_NOTES.md
+          gh release view "$RELEASE_TAG" --json assets > release-assets.json
+          python3 - "${FILES[@]}" <<'PYTHON'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          assets = json.load(open("release-assets.json"))["assets"]
+          expected = {}
+          for filename in sys.argv[1:]:
+              path = Path(filename)
+              expected[path.name] = (path.stat().st_size, "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest())
+          actual = {asset["name"]: (asset["size"], asset["digest"]) for asset in assets}
+          if len(assets) != len(expected) or actual != expected:
+              sys.exit("Размер или SHA256 загруженных файлов не совпадает; релиз оставлен черновиком")
+          print("Все четыре опубликованных в черновике файла совпадают с проверенной сборкой")
+          PYTHON
+          gh release edit "$RELEASE_TAG" --draft=false
