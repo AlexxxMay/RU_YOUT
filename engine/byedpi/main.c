@@ -1331,6 +1331,14 @@ int parse_args(int argc, char **argv)
     if ((size_t )params.dp_n > sizeof(dp->bit) * 8) {
         LOG(LOG_E, "too many groups!\n");
     }
+    /* -X must select native IPv4 sockets, not IPv4-mapped IPv6 sockets. */
+    if (!params.ipv6) {
+        memset(&params.baddr, 0, sizeof(params.baddr));
+        params.baddr.in.sin_family = AF_INET;
+        #ifdef __APPLE__
+        params.baddr.in.sin_len = sizeof(params.baddr.in);
+        #endif
+    }
     if (params.baddr.sa.sa_family != AF_INET6) {
         params.ipv6 = 0;
     }

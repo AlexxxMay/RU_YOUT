@@ -728,9 +728,12 @@ int create_conn(struct poolhd *pool,
         return -1;
     }
     if (bind(sfd, (struct sockaddr *)src, SA_SIZE(src)) < 0) {
-        uniperror("proxy: bind TCP listener");
+        uniperror("proxy: bind outbound TCP socket");
+        close(sfd);
         return -1;
     }
+    LOG(LOG_S, "proxy: outbound TCP socket %s\n",
+        addr.sa.sa_family == AF_INET ? "AF_INET" : "AF_INET6");
     #ifdef __linux__
     int syn_count = 1;
     if (setsockopt(sfd, IPPROTO_TCP,
@@ -821,7 +824,7 @@ static int udp_associate(struct poolhd *pool,
         return -1;
     }
     if (bind(cfd, &addr.sa, SA_SIZE(&addr)) < 0) {
-        uniperror("proxy: bind TCP listener");
+        uniperror("proxy: bind UDP client socket");
         del_event(pool, pair);
         close(cfd);
         return -1;

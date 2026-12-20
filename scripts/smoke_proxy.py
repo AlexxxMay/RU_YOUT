@@ -100,6 +100,15 @@ def run(engine, directory, engine_args):
                     for scheme in ("http", "socks5h"):
                         request(scheme, proxy_port, fixture.server_port, cert)
                 print(f"Attempt {attempt + 1}: HTTPS via CONNECT and SOCKS5; SIGTERM released port")
+            ipv4_log = directory / "ipv4.log"
+            with engine_process(engine, proxy_port, ipv4_log, [*engine_args, "-X", "-x", "1"]) as child:
+                wait_until_ready(child, proxy_port)
+                for scheme in ("http", "socks5h"):
+                    request(scheme, proxy_port, fixture.server_port, cert)
+            report = ipv4_log.read_text(errors="replace")
+            if report.count("proxy: outbound TCP socket AF_INET\n") < 2 or "socket AF_INET6" in report:
+                raise RuntimeError(f"IPv4-only mode did not use native IPv4 for both protocols:\n{report}")
+            print("IPv4-only mode: native AF_INET verified for both CONNECT and SOCKS5")
         except Exception:
             if log.exists():
                 print(log.read_text(errors="replace"), flush=True)
