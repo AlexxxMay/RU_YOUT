@@ -22,6 +22,17 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        Group {
+            if showDiagnostics {
+                diagnosticsPanel
+            } else {
+                settingsPanel
+            }
+        }
+        .frame(width: 388, height: 460)
+    }
+
+    private var settingsPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Настройки")
@@ -47,7 +58,6 @@ struct SettingsView: View {
             }
         }
         .padding(16)
-        .frame(width: 388, height: 460)
     }
 
     // MARK: - Стратегия
@@ -195,7 +205,7 @@ struct SettingsView: View {
 
     private var infoSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("RU_YOUT 0.0.7")
+            Text("RU_YOUT 0.0.8")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.secondary)
             Text("Обход глубокой инспекции пакетов (DPI). Движок: ByeDPI (MIT), адаптирован для macOS.")
@@ -208,27 +218,40 @@ struct SettingsView: View {
                 showDiagnostics = true
             }
             .font(.system(size: 11))
-            .sheet(isPresented: $showDiagnostics) { diagnosticsSheet }
         }
     }
 
-    // MARK: - Диагностика
+    // MARK: - Диагностика (панель внутри окна настроек)
 
-    private var diagnosticsSheet: some View {
+    private var diagnosticsPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button("← Настройки") {
+                    showDiagnostics = false
+                }
+                .font(.system(size: 11))
+                Spacer()
+                Button("Готово") {
+                    presentationMode.wrappedValue.dismiss()
+                }
+            }
+
             Text("Диагностика соединения")
                 .font(.system(size: 14, weight: .semibold))
-            Text("Проверяет DNS, соединение с YouTube напрямую и через обход. Приложите результат к обращению, если что-то не работает.")
+            Text("Проверяет DNS, движок обхода и соединение с YouTube — напрямую и через прокси. Результат приложите к обращению.")
                 .font(.system(size: 10))
                 .foregroundColor(.secondary.opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
+
             ScrollView {
                 Text(diagReport.isEmpty ? "Нажмите «Запустить проверку»." : diagReport)
                     .font(.system(size: 10, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
             }
-            .frame(width: 430, height: 220)
+            .background(Color(NSColor.textBackgroundColor))
             .border(Color.secondary.opacity(0.35))
+
             HStack {
                 Button("Запустить проверку") {
                     diagRunning = true
@@ -245,9 +268,6 @@ struct SettingsView: View {
                     NSPasteboard.general.setString(diagReport, forType: .string)
                 }
                 .disabled(diagReport.isEmpty)
-                Button("Готово") {
-                    showDiagnostics = false
-                }
             }
         }
         .padding(16)

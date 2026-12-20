@@ -18,47 +18,79 @@ enum Diagnostics {
         var lines: [String] = []
         lines.append("== Диагностика RU_YOUT ==")
 
-        // 1. DNS через локальный DoH-резолвер
+        // 1. Лог движка: отправляются ли fake-пакеты
+        let log = engineLogSummary()
+        lines.append("1. Движок обхода (лог): " + log.detail)
+
+        // 2. DNS через локальный DoH-резолвер
         let dns = queryLocalDNS(name: "www.youtube.com")
-        lines.append("1. DNS через DoH-резолвер (127.0.0.1:\(DNSServer.listenPort)): "
+        lines.append("2. DNS через DoH-резолвер (127.0.0.1:\(DNSServer.listenPort)): "
             + (dns.ok ? "OK — " : "ОШИБКА — ") + dns.detail)
 
-        // 2. TCP к youtube напрямую (без прокси)
+        // 3. TCP к youtube напрямую (без прокси)
         let tcp = tcpCheck(host: "www.youtube.com", port: 443, timeout: 6)
-        lines.append("2. TCP к www.youtube.com:443 напрямую: "
+        lines.append("3. TCP к www.youtube.com:443 напрямую: "
             + (tcp.ok ? "OK" : "ОШИБКА — " + tcp.detail))
 
-        // 3. HTTPS через прокси обхода
+        // 4. HTTPS через прокси обхода
         let viaProxy = httpCheck(
             url: URL(string: "https://www.youtube.com/generate_204")!,
             viaProxy: proxyPort, timeout: 8)
-        lines.append("3. YouTube через прокси RU_YOUT: "
+        lines.append("4. YouTube через прокси RU_YOUT: "
             + (viaProxy.ok ? "OK — " : "ОШИБКА — ") + viaProxy.detail)
 
-        // 4. HTTPS к youtube напрямую
+        // 5. HTTPS к youtube напрямую
         let direct = httpCheck(
             url: URL(string: "https://www.youtube.com/generate_204")!,
             viaProxy: nil, timeout: 8)
-        lines.append("4. YouTube напрямую (без прокси): "
+        lines.append("5. YouTube напрямую (без прокси): "
             + (direct.ok ? "OK — " : "ОШИБКА — ") + direct.detail)
 
-        // 5. Контрольный зарубежный хост напрямую
+        // 6. Контрольный зарубежный хост напрямую
         let ctrl = httpCheck(
             url: URL(string: "https://example.com/")!,
             viaProxy: nil, timeout: 8)
-        lines.append("5. Контрольный сайт example.com напрямую: "
+        lines.append("6. Контрольный сайт example.com напрямую: "
             + (ctrl.ok ? "OK — " : "ОШИБКА — ") + ctrl.detail)
 
         lines.append("")
         lines.append("-- Вывод --")
-        lines.append(verdict(dns: dns, tcp: tcp, viaProxy: viaProxy,
+        lines.append(verdict(log: log, dns: dns, tcp: tcp, viaProxy: viaProxy,
                              direct: direct, control: ctrl))
         return lines.joined(separator: "\n")
     }
 
+    /// Сводка по логу движка: работают ли fake-пакеты.
+    private static func engineLogSummary() -> (ok: Bool, detail: String) {
+        guard let data = FileManager.default.contents(atPath: ProxyConfigurator.engineLogFile),
+              let text = String(data: data, encoding: .utf8) else {
+            return (false, "лог не найден — движок ещё не запускался в этот сеанс")
+        }
+        let fakeSent = text.components(separatedBy: "\n")
+            .filter { $0.contains("fake:") && $0.contains("отправлен") }.count
+        let fakeSkip = text.contains("probe не получил")
+        let rawFail = text.contains("raw-сегмент не отправлен")
+        let resolveFail = text.contains("not resolved")
+        var parts: [String] = []
+        if fakeSent > 0 {
+            parts.append("fake-сегменты отправляются (\(fakeSent))")
+        } else if fakeSkip {
+            parts.append("probe не проходит — fake пропускается")
+        } else if rawFail {
+            parts.append("raw-отправка не удалась (нужен root)")
+        } else {
+            parts.append("fake-сегментов в логе нет (стратегия без fake?)")
+        }
+        if resolveFail {
+            parts.append("есть ошибки DNS-резолвинга в движке")
+        }
+        return (fakeSent > 0 && !fakeSkip && !rawFail, parts.joined(separator: "; "))
+    }
+
     // MARK: - Вывод
 
-    private static func verdict(dns: (ok: Bool, detail: String),
+    private static func verdict(log: (ok: Bool, detail: String),
+                                dns: (ok: Bool, detail: String),
                                 tcp: (ok: Bool, detail: String),
                                 viaProxy: (ok: Bool, detail: String),
                                 direct: (ok: Bool, detail: String),
@@ -78,20 +110,24 @@ enum Diagnostics {
                 + "или VLESS/Reality на своём VPS. Этот отчёт подтверждает диагноз."
         }
         if viaProxy.ok {
-            return "Обход РАБОТАЕТ: YouTube доступен через прокси RU_YOUT. "
-                + "Если браузер всё равно показывает «нет подключения» — очистите кэш "
-                + "и ServiceWorker (приватное окно), отключите Kyber и QUIC "
-                + "(Firefox: about:config → security.tls.enable_kyber, network.http.http3.enable), "
-                + "проверьте, что в браузере не задан свой прокси."
+            return "Обход РАБОТАЕТ: YouTube доступен через прокси RU_YOUT (тест системы, как в Safari). "
+                + "Если Яндекс Браузер всё равно не грузит YouTube — дело в браузере: "
+                + "1) Настройки → Сеть → отключите «Турбо-режим» и «Защищённый DNS»; "
+                + "2) в адресной строке введите chrome://flags → «QUIC» → Disabled; "
+                + "3) проверьте, что в настройках прокси браузера стоит «Использовать системные»; "
+                + "4) очистите кэш и ServiceWorker (Ctrl+Shift+Del / приватное окно). "
+                + "Для проверки откройте YouTube в Safari — если там работает, диагноз подтверждён."
         }
         if direct.ok {
             return "YouTube доступен напрямую, но НЕ через обход — обход反而 мешает. "
                 + "Попробуйте стратегию «Мягкая» и пришлите этот отчёт разработчикам."
         }
-        return "Провайдер убивает TLS-соединения с YouTube по SNI (TCP есть, шифрование сбрасывается). "
-            + "Стратегии должны пробивать: «МТС (домашний)» (fake-пакеты) → «ТСПУ» → «Максимальная» "
-            + "(после каждой — переподключиться). Если ни одна не пробивает — фильтр глубокий, "
-            + "остаётся туннель (WARP/VLESS). Пришлите этот отчёт разработчикам."
+        var s = "Провайдер убивает TLS-соединения с YouTube по SNI (TCP есть, шифрование сбрасывается). "
+        s += "Стратегии должны пробивать: «МТС (домашний)» (fake-пакеты) → «ТСПУ» → «Максимальная» "
+        s += "(после каждой — переподключиться). Если в пункте 1 «fake-сегменты отправляются», "
+        s += "а пробоя нет — фильтр глубокий: остаётся туннель (WARP/VLESS). "
+        s += "Если fake не отправляются — пришлите отчёт разработчикам."
+        return s
     }
 
     // MARK: - DNS-запрос к локальному резолверу
