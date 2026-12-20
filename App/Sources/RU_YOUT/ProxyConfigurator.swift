@@ -2,8 +2,7 @@ import Foundation
 
 /// Настройка системного прокси и DNS macOS через networksetup.
 ///
-/// Сначала команда выполняется от текущего пользователя; если macOS требует
-/// права администратора — используется запрос пароля через AppleScript.
+/// Привилегированные команды выполняются через системный диалог AppleScript.
 enum ProxyConfigurator {
 
     static let networksetupPath = "/usr/sbin/networksetup"
@@ -91,13 +90,19 @@ enum ProxyConfigurator {
     /// engineCommand, запускает движок от root (одним запросом пароля:
     /// движку нужны права root для fake-пакетов через raw-сокет).
     static func enable(port: Int, dnsMode: String, doh: Bool = false,
-                       engineCommand: String? = nil) -> Bool {
+                       engineCommand: String? = nil) -> String? {
         let services = listServices()
-        guard !services.isEmpty else { return false }
+        guard !services.isEmpty else { return "Не найдены сетевые службы macOS." }
         let dns = dnsServers(mode: dnsMode)
         var commands: [String] = []
         if let engineCommand {
             commands.append(engineKillCommand)
+            commands.append("""
+                if /usr/sbin/lsof -nP -iTCP:\(port) -sTCP:LISTEN >/dev/null 2>&1; then
+                    echo RU_YOUT_PORT_BUSY
+                    exit 0
+                fi
+                """)
             commands.append(engineCommand)
             commands.append("""
                 attempts=0
@@ -105,7 +110,8 @@ enum ProxyConfigurator {
                     if ! kill -0 "$engine_pid" 2>/dev/null || [ "$attempts" -ge 30 ]; then
                         kill "$engine_pid" 2>/dev/null || true
                         rm -f \(enginePidFile)
-                        exit 1
+                        echo RU_YOUT_ENGINE_FAILED
+                        exit 0
                     fi
                     attempts=$((attempts + 1))
                     sleep 0.2
@@ -140,7 +146,18 @@ enum ProxyConfigurator {
             commands.append("killall -HUP mDNSResponder || true")
             commands.append("killall mDNSResponder || true")
         }
-        return run(commands.joined(separator: "\n"))
+        commands.append("echo RU_YOUT_READY")
+        let result = runAsAdmin(commands.joined(separator: "\n"))
+        guard result.ok else {
+            return "Не удалось применить сетевые настройки: \(result.output)"
+        }
+        if result.output.contains("RU_YOUT_PORT_BUSY") {
+            return "Порт \(port) уже занят. Закройте другой экземпляр RU_YOUT или укажите свободный порт в настройках."
+        }
+        if result.output.contains("RU_YOUT_ENGINE_FAILED") {
+            return "Новый движок не открыл порт \(port). Проверьте хвост лога в диагностике."
+        }
+        return result.output.contains("RU_YOUT_READY") ? nil : "Запуск прокси не подтверждён."
     }
 
     // MARK: - Движок от root
@@ -158,7 +175,32 @@ enum ProxyConfigurator {
 
     /// Остановка движка, запущенного от root (по pidfile).
     static var engineKillCommand: String {
-        return "if [ -f \(enginePidFile) ]; then kill $(cat \(enginePidFile)) 2>/dev/null || true; rm -f \(enginePidFile); fi"
+        return """
+            if [ -f \(enginePidFile) ]; then
+                old_pid=$(/bin/cat \(enginePidFile))
+                keep_pid=0
+                case "$old_pid" in
+                    ''|*[!0-9]*|0|1) ;;
+                    *)
+                        old_command=$(/bin/ps -p "$old_pid" -o comm= 2>/dev/null)
+                        case "$old_command" in
+                            byedpi|*/byedpi|ciadpi|*/ciadpi)
+                                kill "$old_pid" 2>/dev/null || true
+                                attempts=0
+                                while kill -0 "$old_pid" 2>/dev/null && [ "$attempts" -lt 30 ]; do
+                                    attempts=$((attempts + 1))
+                                    sleep 0.1
+                                done
+                                if kill -0 "$old_pid" 2>/dev/null; then keep_pid=1; fi
+                                ;;
+                        esac
+                        ;;
+                esac
+                if [ "$keep_pid" -eq 0 ]; then
+                    rm -f \(enginePidFile)
+                fi
+            fi
+            """
     }
 
     /// Выключает системный прокси и (опционально) возвращает DNS на
@@ -196,10 +238,10 @@ enum ProxyConfigurator {
     private static func run(_ script: String) -> Bool {
         // Не повторяем привилегированные операции без прав после отказа
         // или отмены системного диалога.
-        return runAsAdmin(script)
+        return runAsAdmin(script).ok
     }
 
-    private static func runAsAdmin(_ script: String) -> Bool {
+    private static func runAsAdmin(_ script: String) -> (ok: Bool, output: String) {
         var escaped = script
         escaped = escaped.replacingOccurrences(of: "\\", with: "\\\\")
         escaped = escaped.replacingOccurrences(of: "\"", with: "\\\"")
@@ -207,15 +249,18 @@ enum ProxyConfigurator {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         p.arguments = ["-e", osa]
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
         do {
             try p.run()
         } catch {
-            return false
+            return (false, error.localizedDescription)
         }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        return p.terminationStatus == 0
+        let output = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (p.terminationStatus == 0, output)
     }
 
     private static func shellQuote(_ s: String) -> String {

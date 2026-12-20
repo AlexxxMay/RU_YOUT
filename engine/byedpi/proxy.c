@@ -721,7 +721,7 @@ int create_conn(struct poolhd *pool,
         return -1;
     }
     if (bind(sfd, (struct sockaddr *)src, SA_SIZE(src)) < 0) {
-        uniperror("bind");
+        uniperror("proxy: bind TCP listener");
         return -1;
     }
     #ifdef __linux__
@@ -814,7 +814,7 @@ static int udp_associate(struct poolhd *pool,
         return -1;
     }
     if (bind(cfd, &addr.sa, SA_SIZE(&addr)) < 0) {
-        uniperror("bind");
+        uniperror("proxy: bind TCP listener");
         del_event(pool, pair);
         close(cfd);
         return -1;
@@ -1345,7 +1345,7 @@ int listen_socket(const union sockaddr_u *srv)
         return -1;
     }
     if (bind(srvfd, &srv->sa, SA_SIZE(srv)) < 0) {
-        uniperror("bind");  
+        uniperror("proxy: bind TCP listener");
         close(srvfd);
         return -1;
     }
@@ -1372,11 +1372,10 @@ int run(const union sockaddr_u *srv)
     
     accept_close(0);
     
-    dns_relay_start();
-    
     int fd = listen_socket(srv);
     if (fd < 0) {
         return -1;
     }
+    dns_relay_start();
     return start_event_loop(fd);
 }

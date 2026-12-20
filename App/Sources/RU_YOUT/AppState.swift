@@ -92,10 +92,9 @@ final class AppState: ObservableObject {
                     )
                 }
                 let engineCmd = ProxyConfigurator.engineLaunchCommand(engine: engineURL, args: args)
-                if !ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode,
+                if let startError = ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode,
                                              doh: useDoH, engineCommand: engineCmd) {
-                    DNSServer.shared.stop()
-                    self.finishStart(error: "Не удалось запустить системный прокси. Проверьте права администратора, занятость порта и хвост лога в диагностике.")
+                    self.finishStart(error: startError)
                     return
                 }
                 self.proxyConfigured = true

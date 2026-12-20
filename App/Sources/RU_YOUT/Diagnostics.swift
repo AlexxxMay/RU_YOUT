@@ -29,8 +29,9 @@ enum Diagnostics {
 
         // 3. Прокси-порт слушает?
         let proxy = portListening(port: proxyPort)
+        let logTail = engineLogTail()
         lines.append("3. Прокси RU_YOUT (127.0.0.1:\(proxyPort)): "
-            + (proxy.ok ? "OK — слушает" : "ОШИБКА — не слушает"))
+            + (proxy.ok ? "OK — порт принимает соединения (владелец не проверен)" : "ОШИБКА — не слушает"))
 
         // 4. DNS через локальный DoH-резолвер
         let dns = queryLocalDNS(name: "www.youtube.com")
@@ -69,10 +70,10 @@ enum Diagnostics {
 
         lines.append("")
         lines.append("-- Хвост лога движка --")
-        lines.append(engineLogTail())
+        lines.append(logTail)
         lines.append("")
         lines.append("-- Вывод --")
-        lines.append(verdict(proxy: proxy, dns: dns,
+        lines.append(verdict(proxy: proxy, dns: dns, logTail: logTail,
                              tcp: tcp, viaProxy: viaProxy, direct: direct, control: ctrl))
         return lines.joined(separator: "\n")
     }
@@ -163,6 +164,7 @@ enum Diagnostics {
 
     private static func verdict(proxy: (ok: Bool, detail: String),
                                 dns: (ok: Bool, detail: String),
+                                logTail: String,
                                 tcp: (ok: Bool, detail: String, dnsFail: Bool),
                                 viaProxy: (ok: Bool, detail: String),
                                 direct: (ok: Bool, detail: String),
@@ -170,6 +172,10 @@ enum Diagnostics {
         if viaProxy.ok {
             return "Проверочный запрос YouTube через прокси RU_YOUT вернул HTTP 204. "
                 + "Если сайт не открывается в браузере, проверьте его настройки прокси."
+        }
+        if logTail.contains("proxy: bind TCP listener: Address already in use") {
+            return "Движок не смог занять TCP-порт прокси. Открытый порт не подтверждает, что отвечает RU_YOUT. "
+                + "Закройте другой экземпляр приложения или выберите свободный порт в настройках."
         }
         if direct.ok {
             return "Проверочный запрос YouTube доступен напрямую, но не через прокси RU_YOUT."
@@ -235,7 +241,7 @@ enum Diagnostics {
             recv(fd, raw.baseAddress, raw.count, 0)
         }
         guard n > 12 else {
-            return (false, "резолвер не ответил за 5 с — DoH-провайдеры недоступны?")
+            return (false, "нет ответа за 5 с — локальный резолвер может быть выключен")
         }
         let rcode = buf[3] & 0x0F
         guard rcode == 0 else { return (false, "DNS-ошибка rcode=\(rcode)") }
