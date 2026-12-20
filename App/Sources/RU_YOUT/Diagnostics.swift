@@ -206,7 +206,7 @@ enum Diagnostics {
 
     // MARK: - DNS-запрос к локальному резолверу
 
-    private static func queryLocalDNS(name: String, port: Int = DNSServer.listenPort) -> (ok: Bool, detail: String) {
+    private static func queryLocalDNS(name: String, port: Int32 = DNSServer.listenPort) -> (ok: Bool, detail: String) {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return (false, "не удалось создать сокет") }
         defer { close(fd) }
