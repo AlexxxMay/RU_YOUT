@@ -113,8 +113,10 @@ enum ProxyConfigurator {
         if doh && !dns.isEmpty {
             commands.append("mkdir -p /etc/resolver")
             for d in dohDomains {
+                // Классический формат без port: запросы на 127.0.0.1:53
+                // перехватывает DNS-релей движка и пересылает DoH-резолверу.
                 commands.append(
-                    "{ echo '# \(dohMarker)'; echo 'nameserver 127.0.0.1'; echo 'port \(DNSServer.listenPort)'; } > /etc/resolver/\(d)"
+                    "{ echo '# \(dohMarker)'; echo 'nameserver 127.0.0.1'; } > /etc/resolver/\(d)"
                 )
             }
             commands.append("dscacheutil -flushcache || true")
@@ -122,6 +124,9 @@ enum ProxyConfigurator {
             commands.append("killall mDNSResponder || true")
         }
         if let engineCommand = engineCommand {
+            // Сначала останавливаем прежний движок (в т.ч. от старой версии),
+            // иначе новый не сможет занять порт и в сети останется старый бинарь.
+            commands.append(engineKillCommand)
             commands.append(engineCommand)
         }
         return run(commands.joined(separator: "\n"))

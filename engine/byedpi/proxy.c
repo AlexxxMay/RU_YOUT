@@ -227,6 +227,120 @@ static int stub_lookup(const char *host, struct in_addr *out)
     return -1;
 }
 
+#ifndef _WIN32
+#include <pthread.h>
+
+/* ---- DNS-релей 127.0.0.1:53 -> 127.0.0.1:5300 (DoH-резолвер RU_YOUT) ----
+ * macOS может игнорировать директиву port в /etc/resolver и опрашивать
+ * классический порт 53. Перехватываем такие запросы и пересылаем их
+ * локальному DoH-резолверу. Работает при любом поведении системного
+ * резолвера. Запускается от root вместе с движком. */
+
+static int dns_relay_to_stub(const unsigned char *q, ssize_t qn,
+                             unsigned char *r, size_t rmax)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    struct timeval tv = { 3, 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in stub;
+    memset(&stub, 0, sizeof(stub));
+    stub.sin_family = AF_INET;
+    stub.sin_port = htons(STUB_DNS_PORT);
+    stub.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ssize_t n = -1;
+    if (sendto(s, q, qn, 0, (struct sockaddr *)&stub, sizeof(stub)) == qn)
+        n = recv(s, r, rmax, 0);
+    close(s);
+    return n >= 12 ? (int)n : -1;
+}
+
+static void *dns_relay_udp(void *arg)
+{
+    (void)arg;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return NULL;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(53);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        LOG(LOG_E, "dns-relay: порт 53 занят, UDP-релей не запущен\n");
+        close(fd);
+        return NULL;
+    }
+    LOG(LOG_S, "dns-relay: UDP 127.0.0.1:53 -> 127.0.0.1:%d\n", STUB_DNS_PORT);
+    unsigned char q[4096], r[4096];
+    for (;;) {
+        struct sockaddr_in cli;
+        socklen_t cl = sizeof(cli);
+        ssize_t qn = recvfrom(fd, q, sizeof(q), 0, (struct sockaddr *)&cli, &cl);
+        if (qn < 12) continue;
+        int rn = dns_relay_to_stub(q, qn, r, sizeof(r));
+        if (rn > 0) sendto(fd, r, rn, 0, (struct sockaddr *)&cli, cl);
+    }
+    return NULL;
+}
+
+static void dns_relay_tcp_conn(int cfd)
+{
+    unsigned char q[4096], r[4096];
+    for (;;) {
+        unsigned char lh[2];
+        if (recv(cfd, lh, 2, MSG_WAITALL) != 2) break;
+        size_t qlen = ((size_t)lh[0] << 8) | lh[1];
+        if (qlen < 12 || qlen > sizeof(q)) break;
+        if (recv(cfd, q, qlen, MSG_WAITALL) != (ssize_t)qlen) break;
+        int rn = dns_relay_to_stub(q, (ssize_t)qlen, r, sizeof(r));
+        if (rn < 0) break;
+        unsigned char oh[2] = {
+            (unsigned char)((rn >> 8) & 0xFF), (unsigned char)(rn & 0xFF)
+        };
+        if (send(cfd, oh, 2, 0) != 2) break;
+        if (send(cfd, r, rn, 0) != rn) break;
+    }
+    close(cfd);
+}
+
+static void *dns_relay_tcp(void *arg)
+{
+    (void)arg;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NULL;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(53);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        close(fd);
+        return NULL;
+    }
+    listen(fd, 8);
+    for (;;) {
+        int cfd = accept(fd, NULL, NULL);
+        if (cfd >= 0) dns_relay_tcp_conn(cfd);
+    }
+    return NULL;
+}
+
+static void dns_relay_start(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, dns_relay_udp, NULL) == 0)
+        pthread_detach(t);
+    if (pthread_create(&t, NULL, dns_relay_tcp, NULL) == 0)
+        pthread_detach(t);
+}
+#else
+static void dns_relay_start(void) {}
+#endif
+
 static int resolve(const char *chost, int len, 
         union sockaddr_u *addr, int type) 
 {
@@ -1231,6 +1345,8 @@ int run(const union sockaddr_u *srv)
     #endif
     
     accept_close(0);
+    
+    dns_relay_start();
     
     int fd = listen_socket(srv);
     if (fd < 0) {
