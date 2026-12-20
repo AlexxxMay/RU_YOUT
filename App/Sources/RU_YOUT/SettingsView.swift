@@ -5,6 +5,10 @@ struct SettingsView: View {
     @Binding var settings: AppSettings
     @Environment(\.presentationMode) private var presentationMode
 
+    @State private var showDiagnostics = false
+    @State private var diagReport = ""
+    @State private var diagRunning = false
+
     private static let portFormatter: NumberFormatter = {
         let f = NumberFormatter()
         f.numberStyle = .decimal
@@ -191,7 +195,7 @@ struct SettingsView: View {
 
     private var infoSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("RU_YOUT 0.0.6")
+            Text("RU_YOUT 0.0.7")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.secondary)
             Text("Обход глубокой инспекции пакетов (DPI). Движок: ByeDPI (MIT), адаптирован для macOS.")
@@ -200,6 +204,52 @@ struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Link("github.com/AlexxxMay/RU_YOUT", destination: URL(string: "https://github.com/AlexxxMay/RU_YOUT")!)
                 .font(.system(size: 10))
+            Button("Диагностика соединения…") {
+                showDiagnostics = true
+            }
+            .font(.system(size: 11))
+            .sheet(isPresented: $showDiagnostics) { diagnosticsSheet }
         }
+    }
+
+    // MARK: - Диагностика
+
+    private var diagnosticsSheet: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Диагностика соединения")
+                .font(.system(size: 14, weight: .semibold))
+            Text("Проверяет DNS, соединение с YouTube напрямую и через обход. Приложите результат к обращению, если что-то не работает.")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                Text(diagReport.isEmpty ? "Нажмите «Запустить проверку»." : diagReport)
+                    .font(.system(size: 10, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: 430, height: 220)
+            .border(Color.secondary.opacity(0.35))
+            HStack {
+                Button("Запустить проверку") {
+                    diagRunning = true
+                    diagReport = "Проверка…"
+                    Diagnostics.run(proxyPort: settings.proxyPort) { text in
+                        diagReport = text
+                        diagRunning = false
+                    }
+                }
+                .disabled(diagRunning)
+                Spacer()
+                Button("Скопировать") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(diagReport, forType: .string)
+                }
+                .disabled(diagReport.isEmpty)
+                Button("Готово") {
+                    showDiagnostics = false
+                }
+            }
+        }
+        .padding(16)
     }
 }

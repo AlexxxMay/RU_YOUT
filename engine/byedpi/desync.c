@@ -283,6 +283,10 @@ static int raw_socket(void)
         close(fd);
         return -1;
     }
+    // большой буфер приёма: raw-сокет видит весь TCP-трафик машины,
+    // challenge-ACK не должен теряться под нагрузкой
+    int rcvbuf = 1 << 18;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     fcntl(fd, F_SETFL, O_NONBLOCK);
     raw_fd = fd;
     return fd;
@@ -323,17 +327,32 @@ static int raw_send(const struct raw_tuple *t, uint32_t seq, uint32_t ack,
     char *ps = calloc(1, 12 + tlen);
     if (!buf || !ps) { free(buf); free(ps); return -1; }
 
-    // IP-заголовок
+    // IP-заголовок. ВАЖНО (BSD/macOS raw-сокет): ip_len и ip_off ядро
+    // принимает и проверяет в порядке байтов ХОСТА (см. raw_ip.c: сравнение
+    // ip->ip_len с длиной пакета), на провод переводит само.
     buf[0] = 0x45;
-    buf[2] = (char)(total >> 8);
-    buf[3] = (char)(total & 0xFF);
-    buf[6] = 0x40;                    // DF
+    {
+        uint16_t iplen = (uint16_t)total;
+        memcpy(buf + 2, &iplen, 2);
+        uint16_t ipoff = 0x4000;               // DF, host byte order
+        memcpy(buf + 6, &ipoff, 2);
+        buf[4] = 0x12; buf[5] = 0x34;          // ip_id ненулевой
+    }
     buf[8] = (char)ttl;
     buf[9] = 6;                       // TCP
     memcpy(buf + 12, &t->saddr, 4);
     memcpy(buf + 16, &t->daddr, 4);
-    uint16_t ipcs = inet_cksum(buf, 20, 0);
-    memcpy(buf + 10, &ipcs, 2);
+    // Контрольная сумма IP считается по СЕТЕВОМУ представлению заголовка
+    {
+        char ipnet[20];
+        memcpy(ipnet, buf, 20);
+        uint16_t nlen = htons((uint16_t)total);
+        memcpy(ipnet + 2, &nlen, 2);
+        uint16_t noff = htons(0x4000);
+        memcpy(ipnet + 6, &noff, 2);
+        uint16_t ipcs = inet_cksum(ipnet, 20, 0);
+        memcpy(buf + 10, &ipcs, 2);
+    }
 
     // TCP-заголовок
     char *th = buf + 20;
@@ -407,15 +426,23 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
 {
     struct raw_tuple t;
     uint32_t our_seq, our_ack;
-    if (get_raw_tuple(val->fd, &t) == 0
-            && seq_probe(&t, &our_seq, &our_ack) == 0) {
+    if (get_raw_tuple(val->fd, &t) < 0) {
+        LOG(LOG_E, "fake: нет IPv4-соединения, fake пропущен\n");
+    } else if (seq_probe(&t, &our_seq, &our_ack) < 0) {
+        LOG(LOG_E, "fake: probe не получил challenge-ACK, fake пропущен\n");
+    } else {
         ssize_t flen = pkt.size - pkt.off;
         if (flen > pos) flen = pos;
         if (flen < 0) flen = 0;
         uint8_t ttl = opt->ttl ? (uint8_t)opt->ttl : DEFAULT_TTL;
         // fake: тот же seq, неверная контрольная сумма, TTL ограничен
-        raw_send(&t, our_seq, our_ack,
-            pkt.data + pkt.off, (size_t)flen, ttl, 1);
+        if (raw_send(&t, our_seq, our_ack,
+                pkt.data + pkt.off, (size_t)flen, ttl, 1) == 0) {
+            LOG(LOG_S, "fake: поддельный сегмент отправлен (%zd байт, ttl=%d)\n",
+                flen, (int)ttl);
+        } else {
+            LOG(LOG_E, "fake: raw-сегмент не отправлен (нужен root?)\n");
+        }
     }
     // Настоящие байты — всегда обычным способом (fake им не мешает:
     // сервер отбрасывает сегмент с неверной суммой).
