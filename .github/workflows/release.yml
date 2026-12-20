@@ -5,6 +5,14 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Тег релиза (например, v0.0.13)"
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
 
 permissions:
   contents: write
@@ -31,8 +39,10 @@ jobs:
 
       - name: Build and package
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          VERSION="${RELEASE_TAG#v}"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          swift test --package-path App
           RU_YOUT_VERSION="$VERSION" ./scripts/build_app.sh
           RU_YOUT_VERSION="$VERSION" ./scripts/package.sh
 
@@ -46,7 +56,7 @@ jobs:
   release:
     name: Publish release
     needs: build-macos
-    if: always() && startsWith(github.ref, 'refs/tags/')
+    if: always() && !cancelled() && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -62,28 +72,21 @@ jobs:
       - name: Select and verify artifacts
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
+          BASE="RU_YOUT-$VERSION-macos-universal"
+          FILES=("$BASE.dmg" "$BASE.dmg.sha256" "$BASE.zip" "$BASE.zip.sha256")
           SRC=""
-          # Приоритет пулов: берём первую целую сборку (без слияния одноимённых
-          # файлов из разных артефактов — оно портило файлы)
           for runner in macos-15-intel macos-26-intel macos-15 macos-26; do
             d="artifacts/dist-$runner"
-            if [ -f "$d/RU_YOUT-$VERSION-macos-universal.dmg" ] && \
-               [ -f "$d/RU_YOUT-$VERSION-macos-universal.zip" ]; then
+            if (cd "$d" && shasum -a 256 -c "$BASE.dmg.sha256" "$BASE.zip.sha256") \
+                && [ -f "$d/$BASE.dmg" ] && [ -f "$d/$BASE.zip" ]; then
               SRC="$d"
               break
             fi
           done
-          if [ -z "$SRC" ]; then
-            echo "ОШИБКА: ни один macOS-раннер не создал архивы" >&2
-            find artifacts -type f | head -50 || true
-            exit 1
-          fi
-          echo "Используется сборка: $SRC"
-          # Проверка контрольных сумм (файлы созданы на сборочном раннере)
-          (cd "$SRC" && shasum -a 256 -c ./*.sha256)
+          [ -n "$SRC" ] || { echo "Нет полного набора проверенных файлов" >&2; exit 1; }
           mkdir -p out
-          cp "$SRC"/RU_YOUT-*.zip "$SRC"/RU_YOUT-*.dmg "$SRC"/RU_YOUT-*.sha256 out/
+          for file in "${FILES[@]}"; do cp "$SRC/$file" out/; done
           echo "Контрольные суммы:"
           cat out/*.sha256
           # Публикуем контрольные суммы в заметках релиза
@@ -108,11 +111,11 @@ jobs:
             echo "ОШИБКА: сборка не создала архивов — релиз не выпущен" >&2
             exit 1
           fi
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${FILES[@]}" --clobber
-            gh release edit "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --notes-file RELEASE_NOTES.md
           else
-            gh release create "$GITHUB_REF_NAME" "${FILES[@]}" \
-              --title "RU_YOUT ${GITHUB_REF_NAME#v}" \
+            gh release create "$RELEASE_TAG" "${FILES[@]}" \
+              --target "$GITHUB_SHA" --title "RU_YOUT ${RELEASE_TAG#v}" \
               --notes-file RELEASE_NOTES.md
           fi

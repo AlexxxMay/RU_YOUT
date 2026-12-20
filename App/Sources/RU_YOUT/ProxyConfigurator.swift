@@ -143,7 +143,7 @@ enum ProxyConfigurator {
     /// частности, стратегия «МТС (домашний)».
     static func engineLaunchCommand(engine: URL, args: [String]) -> String {
         let cmd = ([engine.path] + args).map(shellQuote).joined(separator: " ")
-        return "nohup \(cmd) > \(engineLogFile) 2>&1 & echo $! > \(enginePidFile); chmod 644 \(engineLogFile) \(enginePidFile) || true"
+        return "nohup \(cmd) </dev/null > \(engineLogFile) 2>&1 & echo $! > \(enginePidFile); chmod 644 \(engineLogFile) \(enginePidFile) || true"
     }
 
     /// Остановка движка, запущенного от root (по pidfile).
@@ -184,29 +184,9 @@ enum ProxyConfigurator {
     // MARK: - Выполнение
 
     private static func run(_ script: String) -> Bool {
-        // ВАЖНО: сначала — от администратора: скрипту нужны права root для
-        // /etc/resolver, сброса DNS, raw-сокетов движка и DNS-релея на :53.
-        // Запуск от пользователя «проходит» молча, но всё привилегированное
-        // в нём тихо падает — остаётся полусостояние без обхода.
-        if runAsAdmin(script) {
-            return true
-        }
-        return runAsUser(script)
-    }
-
-    private static func runAsUser(_ script: String) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", script]
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
-        do {
-            try p.run()
-        } catch {
-            return false
-        }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        // Не повторяем привилегированные операции без прав после отказа
+        // или отмены системного диалога.
+        return runAsAdmin(script)
     }
 
     private static func runAsAdmin(_ script: String) -> Bool {

@@ -41,6 +41,16 @@ cp "$APP_BIN" "$APP/Contents/MacOS/$APP_NAME"
 cp build/engine/byedpi "$APP/Contents/Resources/bin/byedpi"
 chmod 755 "$APP/Contents/MacOS/$APP_NAME" "$APP/Contents/Resources/bin/byedpi"
 
+for binary in "$APP/Contents/MacOS/$APP_NAME" "$APP/Contents/Resources/bin/byedpi"; do
+    lipo -verify_arch arm64 x86_64 "$binary"
+    for arch in arm64 x86_64; do
+        xcrun vtool -arch "$arch" -show-build "$binary" | awk '
+            $1 == "minos" && ($2 == "11.0" || $2 == "11.0.0") { ok = 1 }
+            END { exit !ok }
+        '
+    done
+done
+
 sed -e "s/__VERSION__/${VERSION}/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 
 if [ -f Resources/icon.png ]; then

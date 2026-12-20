@@ -21,7 +21,7 @@ enum Diagnostics {
 
         // 1. Лог движка: версия движка и fake-пакеты
         let log = engineLogSummary()
-        lines.append("1. Движок обхода (лог): " + log.detail)
+        lines.append("1. Движок обхода (лог): " + log)
 
         // 2. Файлы /etc/resolver
         let resolver = resolverFileCheck()
@@ -43,16 +43,14 @@ enum Diagnostics {
             + (tcp.ok ? "OK" : "ОШИБКА — " + tcp.detail))
 
         // 6. HTTPS через прокси обхода
-        let viaProxy = httpCheck(
-            url: URL(string: "https://www.youtube.com/generate_204")!,
-            viaProxy: proxyPort, timeout: 8)
+        let viaProxy = youtubeProxyCheck(port: proxyPort)
         lines.append("6. YouTube через прокси RU_YOUT: "
             + (viaProxy.ok ? "OK — " : "ОШИБКА — ") + viaProxy.detail)
 
         // 7. HTTPS к youtube напрямую
         let direct = httpCheck(
             url: URL(string: "https://www.youtube.com/generate_204")!,
-            viaProxy: nil, timeout: 8)
+            viaProxy: nil, timeout: 8, expectedStatus: 204)
         lines.append("7. YouTube напрямую (без прокси): "
             + (direct.ok ? "OK — " : "ОШИБКА — ") + direct.detail)
 
@@ -68,7 +66,7 @@ enum Diagnostics {
         lines.append(engineLogTail())
         lines.append("")
         lines.append("-- Вывод --")
-        lines.append(verdict(log: log, resolver: resolver, proxy: proxy, dns: dns,
+        lines.append(verdict(proxy: proxy, dns: dns,
                              tcp: tcp, viaProxy: viaProxy, direct: direct, control: ctrl))
         return lines.joined(separator: "\n")
     }
@@ -113,13 +111,12 @@ enum Diagnostics {
         return (soError == 0, soError == 0 ? "" : "нет")
     }
 
-    /// Сводка по логу движка: версия движка, root/релей и fake-пакеты.
-    private static func engineLogSummary() -> (ok: Bool, detail: String) {
+    /// Сводка по событиям DNS-релея и движка.
+    private static func engineLogSummary() -> String {
         guard let data = FileManager.default.contents(atPath: ProxyConfigurator.engineLogFile),
               let text = String(data: data, encoding: .utf8) else {
-            return (false, "лог не найден — движок ещё не запускался в этот сеанс")
+            return "лог запуска системного движка недоступен"
         }
-        let newEngine = text.contains("resolved via local") || text.contains("dns-relay:")
         let relayActive = text.contains("dns-relay: UDP")
         let fakeSent = text.components(separatedBy: "\n")
             .filter { $0.contains("fake:") && $0.contains("отправлен") }.count
@@ -128,10 +125,9 @@ enum Diagnostics {
         let notResolved = text.components(separatedBy: "\n")
             .filter { $0.contains("not resolved") }.count
         var parts: [String] = []
-        parts.append(newEngine ? "движок текущей версии" : "движок СТАРОЙ версии (переподключитесь!)")
         parts.append(relayActive
             ? "DNS-релей активен (root)"
-            : "DNS-релей НЕ активен (нет root?)")
+            : "в логе нет подтверждения запуска DNS-релея")
         if fakeSent > 0 {
             parts.append("fake-сегменты отправляются (\(fakeSent))")
         } else if fakeSkip {
@@ -144,8 +140,7 @@ enum Diagnostics {
         if notResolved > 0 {
             parts.append("ошибок резолвинга: \(notResolved)")
         }
-        return (newEngine && relayActive && (fakeSent > 0 || notResolved == 0),
-                parts.joined(separator: "; "))
+        return parts.joined(separator: "; ")
     }
 
     /// Последние строки лога движка — для разбора неочевидных случаев.
@@ -160,25 +155,23 @@ enum Diagnostics {
 
     // MARK: - Вывод
 
-    private static func verdict(log: (ok: Bool, detail: String),
-                                resolver: (ok: Bool, detail: String),
-                                proxy: (ok: Bool, detail: String),
+    private static func verdict(proxy: (ok: Bool, detail: String),
                                 dns: (ok: Bool, detail: String),
                                 tcp: (ok: Bool, detail: String, dnsFail: Bool),
                                 viaProxy: (ok: Bool, detail: String),
                                 direct: (ok: Bool, detail: String),
                                 control: (ok: Bool, detail: String)) -> String {
-        if log.detail.contains("СТАРОЙ версии") {
-            return "В сети работает движок СТАРОЙ версии (обновление не подхватилось) — "
-                + "именно поэтому ничего не меняется. Выключите RU_YOUT (красная кнопка), "
-                + "снова включите — движок перезапустится — и повторите проверку."
+        if viaProxy.ok {
+            return "Проверочный запрос YouTube через прокси RU_YOUT вернул HTTP 204. "
+                + "Если сайт не открывается в браузере, проверьте его настройки прокси."
         }
-        if !resolver.ok && log.detail.contains("НЕ активен") {
-            return "Приложение работает БЕЗ прав администратора: /etc/resolver не создан, "
-                + "DNS-релей и fake-пакеты недоступны — обход не может работать. "
-                + "Выключите RU_YOUT и включите снова, ВВЕДЯ ПАРОЛЬ АДМИНИСТРАТОРА "
-                + "(нажмите «Ввести пароль» в системном диалоге). Пароль нужен один раз "
-                + "на каждое подключение."
+        if direct.ok {
+            return "Проверочный запрос YouTube доступен напрямую, но не через прокси RU_YOUT."
+        }
+        if tcp.dnsFail && dns.ok && proxy.ok {
+            return "Локальный DoH возвращает адреса, но системный DNS macOS не разрешает имя YouTube. "
+                + "Проверьте настройки /etc/resolver и запуск DNS-релея на порту 53 (пункты 1–2). "
+                + "Версию движка по этому отчёту определить нельзя."
         }
         if !proxy.ok {
             return "Движок не слушает прокси-порт — Safari именно поэтому показывает "
@@ -186,7 +179,7 @@ enum Diagnostics {
                 + "Переподключитесь (Выкл → Вкл). Если не помогло — пришлите этот отчёт."
         }
         if !dns.ok {
-            return "DNS-резолвер не отвечает: запросы уходят провайдеру и подменяются. "
+            return "Проверка локального DoH-резолвера не прошла (пункт 4). "
                 + "Переподключитесь; если не поможет — DNS-серверы → «Яндекс», DoH включён, "
                 + "и напишите нам этот отчёт."
         }
@@ -195,36 +188,14 @@ enum Diagnostics {
                 + "или отключите VPN/антивирус с фильтрацией трафика."
         }
         if tcp.dnsFail {
-            return "Системный резолвер macOS не разрешает youtube.com — "
-                + "смотрите пункт 2: файла нет или в нём не «nameserver 127.0.0.1». "
-                + "Если в пункте 1 «DNS-релей НЕ активен» — переподключитесь, вводя "
-                + "пароль администратора. DoH-резолвер при этом работает (пункт 4) — "
-                + "это НЕ блокировка по IP."
+            return "Системный DNS macOS не разрешает имя YouTube. Прямое TCP-соединение не проверено."
         }
         if !tcp.ok {
-            return "Провайдер блокирует YouTube по IP-адресам (TCP не устанавливается, "
-                + "хотя DNS работает). Обход DPI тут не поможет — нужен туннель: "
-                + "Cloudflare WARP (бесплатно) или VLESS/Reality на своём VPS."
+            return "Прямое TCP-соединение с проверенным адресом YouTube не установлено. "
+                + "По одной попытке нельзя определить причину сбоя."
         }
-        if viaProxy.ok {
-            return "Обход РАБОТАЕТ: YouTube доступен через прокси RU_YOUT (тест системы, как в Safari). "
-                + "Если Яндекс Браузер всё равно не грузит YouTube — дело в браузере: "
-                + "1) Настройки → Сеть → отключите «Турбо-режим» и «Защищённый DNS»; "
-                + "2) в адресной строке введите chrome://flags → «QUIC» → Disabled; "
-                + "3) проверьте, что в настройках прокси браузера стоит «Использовать системные»; "
-                + "4) очистите кэш и ServiceWorker (Ctrl+Shift+Del / приватное окно). "
-                + "Для проверки откройте YouTube в Safari — если там работает, диагноз подтверждён."
-        }
-        if direct.ok {
-            return "YouTube доступен напрямую, но НЕ через обход — обход反而 мешает. "
-                + "Попробуйте стратегию «Мягкая» и пришлите этот отчёт разработчикам."
-        }
-        var s = "Провайдер убивает TLS-соединения с YouTube по SNI (TCP есть, шифрование сбрасывается). "
-        s += "Выберите стратегию «МТС (домашний)» (fake-пакеты) — в пункте 1 должно появиться "
-        s += "«fake-сегменты отправляются». Затем «ТСПУ» → «Максимальная» "
-        s += "(после каждой — переподключиться). Если fake отправляются, а пробоя нет — "
-        s += "фильтр глубокий: остаётся туннель (WARP/VLESS)."
-        return s
+        return "Прямое TCP-соединение установлено, но HTTPS-проверки YouTube не прошли. "
+            + "Причину сбоя уточняют результаты в пунктах 6–7 и хвост лога."
     }
 
     // MARK: - DNS-запрос к локальному резолверу
@@ -355,16 +326,23 @@ enum Diagnostics {
 
     // MARK: - HTTPS-проверка
 
-    private static func httpCheck(url: URL, viaProxy port: Int?, timeout: TimeInterval) -> (ok: Bool, detail: String) {
+    static func youtubeProxyCheck(port: Int) -> (ok: Bool, detail: String) {
+        httpCheck(url: URL(string: "https://www.youtube.com/generate_204")!,
+                  viaProxy: port, timeout: 8, expectedStatus: 204)
+    }
+
+    private static func httpCheck(url: URL, viaProxy port: Int?, timeout: TimeInterval,
+                                  expectedStatus: Int? = nil) -> (ok: Bool, detail: String) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
         cfg.timeoutIntervalForResource = timeout
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         if let port = port {
             cfg.connectionProxyDictionary = [
-                kCFNetworkProxiesSOCKSEnable as String: true,
-                kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
-                kCFNetworkProxiesSOCKSPort as String: port,
+                kCFNetworkProxiesSOCKSEnable as String: false,
+                kCFNetworkProxiesHTTPSEnable as String: true,
+                kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+                kCFNetworkProxiesHTTPSPort as String: port,
             ]
         } else {
             cfg.connectionProxyDictionary = [
@@ -375,18 +353,23 @@ enum Diagnostics {
         }
         let sem = DispatchSemaphore(value: 0)
         var result: (ok: Bool, detail: String) = (false, "нет ответа")
-        let task = URLSession(configuration: cfg).dataTask(with: url) { _, resp, err in
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: url) { _, resp, err in
             if let err = err {
                 result = (false, shortError(err))
             } else if let http = resp as? HTTPURLResponse {
-                result = (true, "HTTP \(http.statusCode)")
+                result = (expectedStatus.map { $0 == http.statusCode }
+                          ?? (200..<400).contains(http.statusCode), "HTTP \(http.statusCode)")
             } else {
-                result = (true, "ответ получен")
+                result = (false, "ответ не является HTTP")
             }
             sem.signal()
         }
         task.resume()
-        _ = sem.wait(timeout: .now() + timeout + 3)
+        guard sem.wait(timeout: .now() + timeout + 3) == .success else {
+            return (false, "таймаут")
+        }
         return result
     }
 

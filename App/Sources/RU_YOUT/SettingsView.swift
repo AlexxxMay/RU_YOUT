@@ -266,9 +266,9 @@ struct SettingsView: View {
                 Spacer()
                 Button("Скопировать") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(diagReport, forType: .string)
+                    NSPasteboard.general.setString(DiagnosticText.forClipboard(diagReport), forType: .string)
                 }
-                .disabled(diagReport.isEmpty)
+                .disabled(diagRunning || diagReport.isEmpty)
             }
         }
         .padding(16)

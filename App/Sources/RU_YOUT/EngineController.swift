@@ -86,6 +86,7 @@ final class EngineController {
         }
         defer { close(fd) }
         var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(port).bigEndian
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
@@ -97,33 +98,4 @@ final class EngineController {
         return result == 0
     }
 
-    /// Проверка, что трафик реально проходит через прокси.
-    static func healthCheck(port: Int) -> Bool {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 12
-        config.connectionProxyDictionary = [
-            "HTTPEnable": true,
-            "HTTPProxy": "127.0.0.1",
-            "HTTPPort": port,
-            "HTTPSEnable": true,
-            "HTTPSProxy": "127.0.0.1",
-            "HTTPSPort": port,
-        ]
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: URL(string: "https://www.gstatic.com/generate_204")!)
-        request.timeoutInterval = 8
-        let semaphore = DispatchSemaphore(value: 0)
-        var ok = false
-        let task = session.dataTask(with: request) { _, response, _ in
-            if let http = response as? HTTPURLResponse, http.statusCode == 204 {
-                ok = true
-            }
-            semaphore.signal()
-        }
-        task.resume()
-        _ = semaphore.wait(timeout: .now() + 12)
-        return ok
-    }
 }

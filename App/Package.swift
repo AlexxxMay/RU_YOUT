@@ -10,6 +10,7 @@ let package = Package(
         .executableTarget(
             name: "RU_YOUT",
             path: "Sources/RU_YOUT"
-        )
+        ),
+        .testTarget(name: "RU_YOUTTests", dependencies: ["RU_YOUT"])
     ]
 )

@@ -130,13 +130,13 @@ final class AppState: ObservableObject {
             }
 
             DispatchQueue.main.async { self.statusMessage = "Проверка соединения…" }
-            let healthy = EngineController.healthCheck(port: settings.proxyPort)
+            let check = Diagnostics.youtubeProxyCheck(port: settings.proxyPort)
 
             DispatchQueue.main.async {
                 self.engineState = .on
                 self.statusMessage = "Обход DPI активен · 127.0.0.1:\(settings.proxyPort)"
-                if !healthy {
-                    self.warningMessage = "Проверка соединения не пройдена. Попробуйте другую стратегию в настройках."
+                if !check.ok {
+                    self.warningMessage = "Прокси запущен, но проверка YouTube не пройдена: \(check.detail). Запустите диагностику в настройках."
                 }
             }
         }
