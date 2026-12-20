@@ -4,15 +4,22 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
   workflow_dispatch:
     inputs:
       release_tag:
         description: "Тег релиза (например, v0.0.13)"
         required: true
         type: string
+      publish:
+        description: "Опубликовать после проверок (только после ручной проверки кандидата)"
+        type: boolean
+        default: false
 
 env:
-  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || 'v0.0.0' }}
 
 permissions:
   contents: write
@@ -56,6 +63,10 @@ jobs:
           run_checked swift test --package-path App
           run_checked ./scripts/build_app.sh
           run_checked ./scripts/package.sh
+          CHECK_DIR=$(mktemp -d)
+          trap 'rm -rf "$CHECK_DIR"' EXIT
+          ditto -x -k "dist/RU_YOUT-$VERSION-macos-universal.zip" "$CHECK_DIR"
+          run_checked python3 scripts/smoke_proxy.py "$CHECK_DIR/RU_YOUT.app/Contents/Resources/bin/byedpi"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -67,7 +78,7 @@ jobs:
   release:
     name: Publish release
     needs: build-macos
-    if: always() && !cancelled() && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+    if: always() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -109,7 +120,7 @@ jobs:
             echo
             echo "- Коммит: \`$GITHUB_SHA\`"
             echo "- Раннер: \`${SRC#artifacts/dist-}\` ([журнал CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID))"
-            echo "- Проверены Swift-тесты, обе архитектуры, минимальная версия Mach-O, подпись распакованного приложения и монтирование DMG."
+            echo "- Проверены Swift-тесты, обе архитектуры, минимальная версия Mach-O, подпись распакованного приложения, монтирование DMG и локальный HTTPS через CONNECT и SOCKS5 из упакованной сборки."
             echo "- Воспроизведение YouTube в сети конкретного провайдера и запуск на Big Sur не проверялись."
             echo
             echo "### SHA256"

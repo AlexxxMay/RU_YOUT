@@ -381,7 +381,12 @@ static int resolve(const char *chost, int len,
     
     LOG(LOG_S, "resolve: %s\n", host);
     
-    if (params.resolve) {
+    /* HTTP CONNECT can already carry a numeric destination. Do not send a
+     * DNS query for it, or spend the resolver timeout before connecting. */
+    struct in_addr numeric_v4;
+    struct in6_addr numeric_v6;
+    if (params.resolve && inet_pton(AF_INET, host, &numeric_v4) != 1
+            && inet_pton(AF_INET6, host, &numeric_v6) != 1) {
         struct in_addr a4;
         if (stub_lookup(host, &a4) == 0) {
             memset(addr, 0, sizeof(*addr));
