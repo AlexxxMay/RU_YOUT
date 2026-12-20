@@ -164,8 +164,19 @@ static size_t dns_skip_name(const unsigned char *r, size_t i, size_t m)
     return m;
 }
 
+/* Имена DoH-провайдеров не спрашиваем у локального резолвера: стаб
+ * обращается к ним через системный прокси → движок, иначе возникает
+ * цикл «стаб ↔ движок» с взаимоблокировкой DNS. */
+static int is_doh_host(const char *h)
+{
+    return strcmp(h, "cloudflare-dns.com") == 0
+        || strcmp(h, "dns.google") == 0
+        || strcmp(h, "common.dot.dns.yandex.net") == 0;
+}
+
 static int stub_lookup(const char *host, struct in_addr *out)
 {
+    if (is_doh_host(host)) return -1;
     size_t hl = strlen(host);
     if (hl == 0 || hl > 253) return -1;
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -272,7 +283,7 @@ static void *dns_relay_udp(void *arg)
         close(fd);
         return NULL;
     }
-    LOG(LOG_S, "dns-relay: UDP 127.0.0.1:53 -> 127.0.0.1:%d\n", STUB_DNS_PORT);
+    LOG(LOG_E, "dns-relay: UDP 127.0.0.1:53 -> 127.0.0.1:%d\n", STUB_DNS_PORT);
     unsigned char q[4096], r[4096];
     for (;;) {
         struct sockaddr_in cli;
@@ -365,7 +376,7 @@ static int resolve(const char *chost, int len,
             struct sockaddr_in *in = (struct sockaddr_in *)addr;
             in->sin_family = AF_INET;
             in->sin_addr = a4;
-            LOG(LOG_S, "resolved via local DoH-резолвер\n");
+            LOG(LOG_E, "resolved via local DoH-резолвер\n");
             return 0;
         }
     }

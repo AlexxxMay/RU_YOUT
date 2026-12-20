@@ -37,6 +37,10 @@ final class DNSServer {
         cfg.timeoutIntervalForRequest = 3
         cfg.timeoutIntervalForResource = 6
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // DoH-запросы идут НАПРЯМУЮ, минуя системный прокси: иначе стаб
+        // обращается к DoH через движок, а движок спрашивает стаб —
+        // взаимоблокировка «стаб ↔ движок» и DNS встаёт колом.
+        cfg.connectionProxyDictionary = [:]
         session = URLSession(configuration: cfg)
     }
 

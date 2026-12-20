@@ -233,7 +233,7 @@ enum Diagnostics {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return (false, "не удалось создать сокет") }
         defer { close(fd) }
-        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_in()
@@ -258,7 +258,7 @@ enum Diagnostics {
             recv(fd, raw.baseAddress, raw.count, 0)
         }
         guard n > 12 else {
-            return (false, "резолвер не ответил за 3 с — DoH-провайдеры недоступны?")
+            return (false, "резолвер не ответил за 5 с — DoH-провайдеры недоступны?")
         }
         let rcode = buf[3] & 0x0F
         guard rcode == 0 else { return (false, "DNS-ошибка rcode=\(rcode)") }

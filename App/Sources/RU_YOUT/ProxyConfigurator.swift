@@ -101,7 +101,7 @@ enum ProxyConfigurator {
             commands.append("\(networksetupPath) -setwebproxy \(name) 127.0.0.1 \(port)")
             commands.append("\(networksetupPath) -setsecurewebproxy \(name) 127.0.0.1 \(port)")
             commands.append("\(networksetupPath) -setsocksfirewallproxy \(name) 127.0.0.1 \(port)")
-            commands.append("\(networksetupPath) -setproxybypassdomains \(name) localhost 127.0.0.1 '*.local' 169.254/16")
+            commands.append("\(networksetupPath) -setproxybypassdomains \(name) localhost 127.0.0.1 '*.local' 169.254/16 cloudflare-dns.com dns.google common.dot.dns.yandex.net")
             commands.append("\(networksetupPath) -setwebproxystate \(name) on")
             commands.append("\(networksetupPath) -setsecurewebproxystate \(name) on")
             commands.append("\(networksetupPath) -setsocksfirewallproxystate \(name) on")

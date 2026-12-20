@@ -438,7 +438,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
         // fake: тот же seq, неверная контрольная сумма, TTL ограничен
         if (raw_send(&t, our_seq, our_ack,
                 pkt.data + pkt.off, (size_t)flen, ttl, 1) == 0) {
-            LOG(LOG_S, "fake: поддельный сегмент отправлен (%zd байт, ttl=%d)\n",
+            LOG(LOG_E, "fake: поддельный сегмент отправлен (%zd байт, ttl=%d)\n",
                 flen, (int)ttl);
         } else {
             LOG(LOG_E, "fake: raw-сегмент не отправлен (нужен root?)\n");
