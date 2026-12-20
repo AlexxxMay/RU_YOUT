@@ -42,7 +42,7 @@ cp build/engine/byedpi "$APP/Contents/Resources/bin/byedpi"
 chmod 755 "$APP/Contents/MacOS/$APP_NAME" "$APP/Contents/Resources/bin/byedpi"
 
 for binary in "$APP/Contents/MacOS/$APP_NAME" "$APP/Contents/Resources/bin/byedpi"; do
-    lipo -verify_arch arm64 x86_64 "$binary"
+    lipo "$binary" -verify_arch arm64 x86_64
     for arch in arm64 x86_64; do
         metadata=$(otool -arch "$arch" -l "$binary")
         if ! printf '%s\n' "$metadata" | awk '
