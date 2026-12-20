@@ -44,10 +44,20 @@ chmod 755 "$APP/Contents/MacOS/$APP_NAME" "$APP/Contents/Resources/bin/byedpi"
 for binary in "$APP/Contents/MacOS/$APP_NAME" "$APP/Contents/Resources/bin/byedpi"; do
     lipo -verify_arch arm64 x86_64 "$binary"
     for arch in arm64 x86_64; do
-        xcrun vtool -arch "$arch" -show-build "$binary" | awk '
-            $1 == "minos" && ($2 == "11.0" || $2 == "11.0.0") { ok = 1 }
+        metadata=$(otool -arch "$arch" -l "$binary")
+        if ! printf '%s\n' "$metadata" | awk '
+            $1 == "cmd" { command = $2 }
+            (command == "LC_BUILD_VERSION" && $1 == "minos") ||
+            (command == "LC_VERSION_MIN_MACOSX" && $1 == "version") {
+                split($2, v, ".")
+                print "Minimum macOS: " $2
+                if (v[1] < 11 || (v[1] == 11 && v[2]+0 == 0 && v[3]+0 == 0)) ok = 1
+            }
             END { exit !ok }
-        '
+        '; then
+            echo "ОШИБКА: $binary ($arch) не подтверждает совместимость с macOS 11.0" >&2
+            exit 1
+        fi
     done
 done
 
