@@ -64,6 +64,9 @@ enum Diagnostics {
             + (ctrl.ok ? "OK — " : "ОШИБКА — ") + ctrl.detail)
 
         lines.append("")
+        lines.append("-- Хвост лога движка --")
+        lines.append(engineLogTail())
+        lines.append("")
         lines.append("-- Вывод --")
         lines.append(verdict(log: log, resolver: resolver, proxy: proxy, dns: dns,
                              tcp: tcp, viaProxy: viaProxy, direct: direct, control: ctrl))
@@ -110,13 +113,14 @@ enum Diagnostics {
         return (soError == 0, soError == 0 ? "" : "нет")
     }
 
-    /// Сводка по логу движка: версия движка и работают ли fake-пакеты.
+    /// Сводка по логу движка: версия движка, root/релей и fake-пакеты.
     private static func engineLogSummary() -> (ok: Bool, detail: String) {
         guard let data = FileManager.default.contents(atPath: ProxyConfigurator.engineLogFile),
               let text = String(data: data, encoding: .utf8) else {
             return (false, "лог не найден — движок ещё не запускался в этот сеанс")
         }
         let newEngine = text.contains("resolved via local") || text.contains("dns-relay:")
+        let relayActive = text.contains("dns-relay: UDP")
         let fakeSent = text.components(separatedBy: "\n")
             .filter { $0.contains("fake:") && $0.contains("отправлен") }.count
         let fakeSkip = text.contains("probe не получил")
@@ -125,6 +129,9 @@ enum Diagnostics {
             .filter { $0.contains("not resolved") }.count
         var parts: [String] = []
         parts.append(newEngine ? "движок текущей версии" : "движок СТАРОЙ версии (переподключитесь!)")
+        parts.append(relayActive
+            ? "DNS-релей активен (root)"
+            : "DNS-релей НЕ активен (нет root?)")
         if fakeSent > 0 {
             parts.append("fake-сегменты отправляются (\(fakeSent))")
         } else if fakeSkip {
@@ -137,7 +144,18 @@ enum Diagnostics {
         if notResolved > 0 {
             parts.append("ошибок резолвинга: \(notResolved)")
         }
-        return (newEngine && (fakeSent > 0 || notResolved == 0), parts.joined(separator: "; "))
+        return (newEngine && relayActive && (fakeSent > 0 || notResolved == 0),
+                parts.joined(separator: "; "))
+    }
+
+    /// Последние строки лога движка — для разбора неочевидных случаев.
+    private static func engineLogTail(_ maxLines: Int = 12) -> String {
+        guard let data = FileManager.default.contents(atPath: ProxyConfigurator.engineLogFile),
+              let text = String(data: data, encoding: .utf8) else {
+            return "(лог пуст)"
+        }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        return lines.suffix(maxLines).joined(separator: "\n")
     }
 
     // MARK: - Вывод
@@ -155,6 +173,13 @@ enum Diagnostics {
                 + "именно поэтому ничего не меняется. Выключите RU_YOUT (красная кнопка), "
                 + "снова включите — движок перезапустится — и повторите проверку."
         }
+        if !resolver.ok && log.detail.contains("НЕ активен") {
+            return "Приложение работает БЕЗ прав администратора: /etc/resolver не создан, "
+                + "DNS-релей и fake-пакеты недоступны — обход не может работать. "
+                + "Выключите RU_YOUT и включите снова, ВВЕДЯ ПАРОЛЬ АДМИНИСТРАТОРА "
+                + "(нажмите «Ввести пароль» в системном диалоге). Пароль нужен один раз "
+                + "на каждое подключение."
+        }
         if !proxy.ok {
             return "Движок не слушает прокси-порт — Safari именно поэтому показывает "
                 + "«Не может подключиться к прокси-серверу (ошибка 310)». "
@@ -171,9 +196,10 @@ enum Diagnostics {
         }
         if tcp.dnsFail {
             return "Системный резолвер macOS не разрешает youtube.com — "
-                + "смотрите пункт 2: если файла нет или в нём не «nameserver 127.0.0.1» — "
-                + "переподключитесь (приложение пересоздаёт файлы и сбрасывает DNS-кэш). "
-                + "DoH-резолвер при этом работает (пункт 4) — это НЕ блокировка по IP."
+                + "смотрите пункт 2: файла нет или в нём не «nameserver 127.0.0.1». "
+                + "Если в пункте 1 «DNS-релей НЕ активен» — переподключитесь, вводя "
+                + "пароль администратора. DoH-резолвер при этом работает (пункт 4) — "
+                + "это НЕ блокировка по IP."
         }
         if !tcp.ok {
             return "Провайдер блокирует YouTube по IP-адресам (TCP не устанавливается, "

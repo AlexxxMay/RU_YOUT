@@ -118,6 +118,7 @@ enum ProxyConfigurator {
                 commands.append(
                     "{ echo '# \(dohMarker)'; echo 'nameserver 127.0.0.1'; } > /etc/resolver/\(d)"
                 )
+                commands.append("chmod 644 /etc/resolver/\(d) || true")
             }
             commands.append("dscacheutil -flushcache || true")
             commands.append("killall -HUP mDNSResponder || true")
@@ -142,7 +143,7 @@ enum ProxyConfigurator {
     /// частности, стратегия «МТС (домашний)».
     static func engineLaunchCommand(engine: URL, args: [String]) -> String {
         let cmd = ([engine.path] + args).map(shellQuote).joined(separator: " ")
-        return "nohup \(cmd) > \(engineLogFile) 2>&1 & echo $! > \(enginePidFile)"
+        return "nohup \(cmd) > \(engineLogFile) 2>&1 & echo $! > \(enginePidFile); chmod 644 \(engineLogFile) \(enginePidFile) || true"
     }
 
     /// Остановка движка, запущенного от root (по pidfile).
@@ -183,10 +184,14 @@ enum ProxyConfigurator {
     // MARK: - Выполнение
 
     private static func run(_ script: String) -> Bool {
-        if runAsUser(script) {
+        // ВАЖНО: сначала — от администратора: скрипту нужны права root для
+        // /etc/resolver, сброса DNS, raw-сокетов движка и DNS-релея на :53.
+        // Запуск от пользователя «проходит» молча, но всё привилегированное
+        // в нём тихо падает — остаётся полусостояние без обхода.
+        if runAsAdmin(script) {
             return true
         }
-        return runAsAdmin(script)
+        return runAsUser(script)
     }
 
     private static func runAsUser(_ script: String) -> Bool {
