@@ -95,7 +95,7 @@ final class AppState: ObservableObject {
                 if !ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode,
                                              doh: useDoH, engineCommand: engineCmd) {
                     DNSServer.shared.stop()
-                    self.finishStart(error: "Не удалось настроить сеть (требуется пароль администратора)")
+                    self.finishStart(error: "Не удалось запустить системный прокси. Проверьте права администратора, занятость порта и хвост лога в диагностике.")
                     return
                 }
                 self.proxyConfigured = true
@@ -134,7 +134,9 @@ final class AppState: ObservableObject {
 
             DispatchQueue.main.async {
                 self.engineState = .on
-                self.statusMessage = "Обход DPI активен · 127.0.0.1:\(settings.proxyPort)"
+                self.statusMessage = check.ok
+                    ? "YouTube ответил через прокси · 127.0.0.1:\(settings.proxyPort)"
+                    : "Прокси запущен · доступ к YouTube не подтверждён"
                 if !check.ok {
                     self.warningMessage = "Прокси запущен, но проверка YouTube не пройдена: \(check.detail). Запустите диагностику в настройках."
                 }

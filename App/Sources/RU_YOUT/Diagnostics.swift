@@ -37,6 +37,12 @@ enum Diagnostics {
         lines.append("4. DNS через DoH-резолвер (127.0.0.1:\(DNSServer.listenPort)): "
             + (dns.ok ? "OK — " : "ОШИБКА — ") + dns.detail)
 
+        if resolver.ok {
+            let relay = queryLocalDNS(name: "www.youtube.com", port: 53)
+            lines.append("4a. DNS через релей (127.0.0.1:53): "
+                + (relay.ok ? "OK — " : "ОШИБКА — ") + relay.detail)
+        }
+
         // 5. TCP к youtube напрямую (без прокси)
         let tcp = tcpCheck(host: "www.youtube.com", port: 443, timeout: 6)
         lines.append("5. TCP к www.youtube.com:443 напрямую: "
@@ -200,7 +206,7 @@ enum Diagnostics {
 
     // MARK: - DNS-запрос к локальному резолверу
 
-    private static func queryLocalDNS(name: String) -> (ok: Bool, detail: String) {
+    private static func queryLocalDNS(name: String, port: Int = DNSServer.listenPort) -> (ok: Bool, detail: String) {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return (false, "не удалось создать сокет") }
         defer { close(fd) }
@@ -210,7 +216,7 @@ enum Diagnostics {
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(DNSServer.listenPort).bigEndian
+        addr.sin_port = in_port_t(port).bigEndian
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
 
         let query = dnsQuery(name: name, id: 0x4A55)

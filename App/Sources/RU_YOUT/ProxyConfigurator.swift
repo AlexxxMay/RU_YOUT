@@ -96,6 +96,22 @@ enum ProxyConfigurator {
         guard !services.isEmpty else { return false }
         let dns = dnsServers(mode: dnsMode)
         var commands: [String] = []
+        if let engineCommand {
+            commands.append(engineKillCommand)
+            commands.append(engineCommand)
+            commands.append("""
+                attempts=0
+                while ! /usr/sbin/lsof -nP -a -p "$engine_pid" -iTCP:\(port) -sTCP:LISTEN >/dev/null 2>&1; do
+                    if ! kill -0 "$engine_pid" 2>/dev/null || [ "$attempts" -ge 30 ]; then
+                        kill "$engine_pid" 2>/dev/null || true
+                        rm -f \(enginePidFile)
+                        exit 1
+                    fi
+                    attempts=$((attempts + 1))
+                    sleep 0.2
+                done
+                """)
+        }
         for svc in services {
             let name = shellQuote(svc)
             commands.append("\(networksetupPath) -setwebproxy \(name) 127.0.0.1 \(port)")
@@ -124,12 +140,6 @@ enum ProxyConfigurator {
             commands.append("killall -HUP mDNSResponder || true")
             commands.append("killall mDNSResponder || true")
         }
-        if let engineCommand = engineCommand {
-            // Сначала останавливаем прежний движок (в т.ч. от старой версии),
-            // иначе новый не сможет занять порт и в сети останется старый бинарь.
-            commands.append(engineKillCommand)
-            commands.append(engineCommand)
-        }
         return run(commands.joined(separator: "\n"))
     }
 
@@ -138,12 +148,12 @@ enum ProxyConfigurator {
     static let enginePidFile = "/tmp/ru_yout_engine.pid"
     static let engineLogFile = "/tmp/ru_yout_engine.log"
 
-    /// Команда запуска движка от root: nohup + pidfile (для остановки).
+    /// Команда запуска движка от root: игнорирование HUP + pidfile (для остановки).
     /// Права root нужны для fake-пакетов (raw-сокет) — их использует, в
     /// частности, стратегия «МТС (домашний)».
     static func engineLaunchCommand(engine: URL, args: [String]) -> String {
         let cmd = ([engine.path] + args).map(shellQuote).joined(separator: " ")
-        return "nohup \(cmd) </dev/null > \(engineLogFile) 2>&1 & echo $! > \(enginePidFile); chmod 644 \(engineLogFile) \(enginePidFile) || true"
+        return "(trap '' HUP; exec \(cmd)) </dev/null > \(engineLogFile) 2>&1 & engine_pid=$!; echo \"$engine_pid\" > \(enginePidFile); chmod 644 \(engineLogFile) \(enginePidFile) || true"
     }
 
     /// Остановка движка, запущенного от root (по pidfile).

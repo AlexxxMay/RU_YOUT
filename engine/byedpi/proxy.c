@@ -181,10 +181,13 @@ static int stub_lookup(const char *host, struct in_addr *out)
     if (hl == 0 || hl > 253) return -1;
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
-    struct timeval tv = { 2, 0 };
+    struct timeval tv = { 5, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
+#ifdef __APPLE__
+    a.sin_len = sizeof(a);
+#endif
     a.sin_family = AF_INET;
     a.sin_port = htons(STUB_DNS_PORT);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -252,10 +255,13 @@ static int dns_relay_to_stub(const unsigned char *q, ssize_t qn,
 {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return -1;
-    struct timeval tv = { 3, 0 };
+    struct timeval tv = { 5, 0 };
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct sockaddr_in stub;
     memset(&stub, 0, sizeof(stub));
+#ifdef __APPLE__
+    stub.sin_len = sizeof(stub);
+#endif
     stub.sin_family = AF_INET;
     stub.sin_port = htons(STUB_DNS_PORT);
     stub.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -275,11 +281,14 @@ static void *dns_relay_udp(void *arg)
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
+#ifdef __APPLE__
+    a.sin_len = sizeof(a);
+#endif
     a.sin_family = AF_INET;
     a.sin_port = htons(53);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-        LOG(LOG_E, "dns-relay: порт 53 занят, UDP-релей не запущен\n");
+        uniperror("dns-relay: bind UDP 127.0.0.1:53");
         close(fd);
         return NULL;
     }
@@ -325,6 +334,9 @@ static void *dns_relay_tcp(void *arg)
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
+#ifdef __APPLE__
+    a.sin_len = sizeof(a);
+#endif
     a.sin_family = AF_INET;
     a.sin_port = htons(53);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -374,6 +386,9 @@ static int resolve(const char *chost, int len,
         if (stub_lookup(host, &a4) == 0) {
             memset(addr, 0, sizeof(*addr));
             struct sockaddr_in *in = (struct sockaddr_in *)addr;
+#ifdef __APPLE__
+            in->sin_len = sizeof(*in);
+#endif
             in->sin_family = AF_INET;
             in->sin_addr = a4;
             LOG(LOG_E, "resolved via local DoH-резолвер\n");

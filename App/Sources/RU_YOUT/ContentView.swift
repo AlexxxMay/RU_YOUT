@@ -57,7 +57,7 @@ struct ContentView: View {
         case .starting:
             return "ПОДКЛЮЧЕНИЕ…"
         case .on:
-            return "ВЫ В СЕТИ"
+            return app.warningMessage == nil ? "ВЫ В СЕТИ" : "ОТКЛЮЧИТЬ"
         }
     }
 
@@ -68,7 +68,9 @@ struct ContentView: View {
         case .starting:
             return Color(red: 0.78, green: 0.42, blue: 0.12)
         case .on:
-            return Color(red: 0.13, green: 0.62, blue: 0.28)
+            return app.warningMessage == nil
+                ? Color(red: 0.13, green: 0.62, blue: 0.28)
+                : Color(red: 0.78, green: 0.42, blue: 0.12)
         }
     }
 
