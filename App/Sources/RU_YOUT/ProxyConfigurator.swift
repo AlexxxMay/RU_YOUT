@@ -119,6 +119,7 @@ enum ProxyConfigurator {
             }
             commands.append("dscacheutil -flushcache || true")
             commands.append("killall -HUP mDNSResponder || true")
+            commands.append("killall mDNSResponder || true")
         }
         if let engineCommand = engineCommand {
             commands.append(engineCommand)
@@ -167,6 +168,7 @@ enum ProxyConfigurator {
             }
             commands.append("dscacheutil -flushcache || true")
             commands.append("killall -HUP mDNSResponder || true")
+            commands.append("killall mDNSResponder || true")
         }
         // Останавливаем движок (в т.ч. запущенный от root)
         commands.append(engineKillCommand)

@@ -147,6 +147,86 @@ static inline int nb_socket(int domain, int type)
 }
 
 
+/* Локальный DoH-резолвер RU_YOUT (127.0.0.1:5300). Системный резолвер
+ * macOS может кэшировать отказы для youtube.com (UDP/53 провайдера
+ * перехватывается), поэтому имена спрашиваем напрямую у резолвера
+ * приложения, и только при неудаче — у системы. */
+#define STUB_DNS_PORT 5300
+
+static size_t dns_skip_name(const unsigned char *r, size_t i, size_t m)
+{
+    while (i < m) {
+        unsigned char l = r[i];
+        if (l == 0) return i + 1;
+        if ((l & 0xC0) == 0xC0) return i + 2;
+        i += 1u + (size_t)l;
+    }
+    return m;
+}
+
+static int stub_lookup(const char *host, struct in_addr *out)
+{
+    size_t hl = strlen(host);
+    if (hl == 0 || hl > 253) return -1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(STUB_DNS_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    unsigned char q[512];
+    size_t n = 0;
+    q[n++] = 0x71; q[n++] = 0x23;           // id
+    q[n++] = 0x01; q[n++] = 0x00;           // RD
+    q[n++] = 0; q[n++] = 1;                 // QD=1
+    memset(q + n, 0, 6); n += 6;            // AN/NS/AR = 0
+    const char *p = host;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t l = dot ? (size_t)(dot - p) : strlen(p);
+        if (l == 0 || l > 63 || n + l + 6 > sizeof(q)) {
+            close(fd);
+            return -1;
+        }
+        q[n++] = (unsigned char)l;
+        memcpy(q + n, p, l);
+        n += l;
+        if (!dot) break;
+        p = dot + 1;
+    }
+    q[n++] = 0;
+    q[n++] = 0; q[n++] = 1;                 // A
+    q[n++] = 0; q[n++] = 1;                 // IN
+    if (sendto(fd, q, n, 0, (struct sockaddr *)&a, sizeof(a)) != (ssize_t)n) {
+        close(fd);
+        return -1;
+    }
+    unsigned char r[2048];
+    ssize_t m = recv(fd, r, sizeof(r), 0);
+    close(fd);
+    if (m < 12 || (r[2] & 0x02) || (r[3] & 0x0F) != 0) return -1;
+    size_t i = dns_skip_name(r, 12, (size_t)m) + 4;
+    unsigned short an = (unsigned short)((r[6] << 8) | r[7]);
+    for (unsigned short k = 0; k < an && i + 12 <= (size_t)m; k++) {
+        i = dns_skip_name(r, i, (size_t)m);
+        if (i + 10 > (size_t)m) return -1;
+        unsigned short type = (unsigned short)((r[i] << 8) | r[i + 1]);
+        unsigned short rdlen = (unsigned short)((r[i + 8] << 8) | r[i + 9]);
+        i += 10;
+        if (type == 1 && rdlen == 4 && i + 4 <= (size_t)m) {
+            memcpy(&out->s_addr, r + i, 4);
+            return 0;
+        }
+        if (i + rdlen > (size_t)m) return -1;
+        i += rdlen;
+    }
+    return -1;
+}
+
 static int resolve(const char *chost, int len, 
         union sockaddr_u *addr, int type) 
 {
@@ -163,6 +243,18 @@ static int resolve(const char *chost, int len,
     memcpy(host, chost, len);
     
     LOG(LOG_S, "resolve: %s\n", host);
+    
+    if (params.resolve) {
+        struct in_addr a4;
+        if (stub_lookup(host, &a4) == 0) {
+            memset(addr, 0, sizeof(*addr));
+            struct sockaddr_in *in = (struct sockaddr_in *)addr;
+            in->sin_family = AF_INET;
+            in->sin_addr = a4;
+            LOG(LOG_S, "resolved via local DoH-резолвер\n");
+            return 0;
+        }
+    }
     
     if (getaddrinfo(host, 0, &hints, &res) || !res) {
         return -1;

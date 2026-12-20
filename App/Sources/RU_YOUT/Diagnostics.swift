@@ -7,16 +7,17 @@ import CFNetwork
 enum Diagnostics {
 
     /// Запускает проверки в фоне и возвращает готовый текст отчёта.
-    static func run(proxyPort: Int, completion: @escaping (String) -> Void) {
+    static func run(proxyPort: Int, strategy: String, completion: @escaping (String) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let text = runSync(proxyPort: proxyPort)
+            let text = runSync(proxyPort: proxyPort, strategy: strategy)
             DispatchQueue.main.async { completion(text) }
         }
     }
 
-    private static func runSync(proxyPort: Int) -> String {
+    private static func runSync(proxyPort: Int, strategy: String) -> String {
         var lines: [String] = []
         lines.append("== Диагностика RU_YOUT ==")
+        lines.append("Стратегия: \(strategy)")
 
         // 1. Лог движка: отправляются ли fake-пакеты
         let log = engineLogSummary()
@@ -91,7 +92,7 @@ enum Diagnostics {
 
     private static func verdict(log: (ok: Bool, detail: String),
                                 dns: (ok: Bool, detail: String),
-                                tcp: (ok: Bool, detail: String),
+                                tcp: (ok: Bool, detail: String, dnsFail: Bool),
                                 viaProxy: (ok: Bool, detail: String),
                                 direct: (ok: Bool, detail: String),
                                 control: (ok: Bool, detail: String)) -> String {
@@ -104,10 +105,18 @@ enum Diagnostics {
             return "Даже контрольный сайт недоступен напрямую — проверьте интернет-соединение "
                 + "или отключите VPN/антивирус с фильтрацией трафика."
         }
+        if tcp.dnsFail {
+            return "Системный резолвер macOS не разрешает youtube.com (кэш или подмена DNS) — "
+                + "именно поэтому движок пишет «not resolved» и обход не включается. "
+                + "DoH-резолвер приложения при этом работает (пункт 2). "
+                + "Переподключитесь (приложение полностью сбрасывает DNS-кэш) и запустите "
+                + "проверку снова. Если ошибка повторяется — пришлите этот отчёт разработчикам. "
+                + "Это НЕ блокировка по IP — туннель не нужен."
+        }
         if !tcp.ok {
-            return "Провайдер блокирует YouTube по IP-адресам (TCP не устанавливается). "
-                + "Обход DPI тут не поможет — нужен туннель: Cloudflare WARP (бесплатно) "
-                + "или VLESS/Reality на своём VPS. Этот отчёт подтверждает диагноз."
+            return "Провайдер блокирует YouTube по IP-адресам (TCP не устанавливается, "
+                + "хотя DNS работает). Обход DPI тут не поможет — нужен туннель: "
+                + "Cloudflare WARP (бесплатно) или VLESS/Reality на своём VPS."
         }
         if viaProxy.ok {
             return "Обход РАБОТАЕТ: YouTube доступен через прокси RU_YOUT (тест системы, как в Safari). "
@@ -123,10 +132,10 @@ enum Diagnostics {
                 + "Попробуйте стратегию «Мягкая» и пришлите этот отчёт разработчикам."
         }
         var s = "Провайдер убивает TLS-соединения с YouTube по SNI (TCP есть, шифрование сбрасывается). "
-        s += "Стратегии должны пробивать: «МТС (домашний)» (fake-пакеты) → «ТСПУ» → «Максимальная» "
-        s += "(после каждой — переподключиться). Если в пункте 1 «fake-сегменты отправляются», "
-        s += "а пробоя нет — фильтр глубокий: остаётся туннель (WARP/VLESS). "
-        s += "Если fake не отправляются — пришлите отчёт разработчикам."
+        s += "Выберите стратегию «МТС (домашний)» (fake-пакеты) — в пункте 1 должно появиться "
+        s += "«fake-сегменты отправляются». Затем «ТСПУ» → «Максимальная» "
+        s += "(после каждой — переподключиться). Если fake отправляются, а пробоя нет — "
+        s += "фильтр глубокий: остаётся туннель (WARP/VLESS)."
         return s
     }
 
@@ -222,7 +231,7 @@ enum Diagnostics {
 
     // MARK: - TCP-проверка (устанавливается ли соединение вообще)
 
-    private static func tcpCheck(host: String, port: Int, timeout: TimeInterval) -> (ok: Bool, detail: String) {
+    private static func tcpCheck(host: String, port: Int, timeout: TimeInterval) -> (ok: Bool, detail: String, dnsFail: Bool) {
         var hints = addrinfo()
         hints.ai_family = AF_INET
         hints.ai_socktype = SOCK_STREAM
@@ -230,30 +239,30 @@ enum Diagnostics {
         var res: UnsafeMutablePointer<addrinfo>?
         let rc = getaddrinfo(host, String(port), &hints, &res)
         guard rc == 0, let first = res else {
-            return (false, "DNS не нашёл хост (gai=\(rc))")
+            return (false, "системный резолвер не разрешил имя (gai=\(rc))", true)
         }
         defer { freeaddrinfo(res) }
 
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return (false, "не удалось создать сокет") }
+        guard fd >= 0 else { return (false, "не удалось создать сокет", false) }
         defer { close(fd) }
         fcntl(fd, F_SETFL, O_NONBLOCK)
         let cr = connect(fd, first.pointee.ai_addr, first.pointee.ai_addrlen)
         if cr != 0 {
             guard errno == EINPROGRESS else {
-                return (false, "connect: \(String(cString: strerror(errno)))")
+                return (false, "connect: \(String(cString: strerror(errno)))", false)
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
             let pr = poll(&pfd, 1, Int32(timeout * 1000))
-            guard pr > 0 else { return (false, "таймаут — адрес недоступен") }
+            guard pr > 0 else { return (false, "таймаут — адрес недоступен (IP заблокирован?)", false) }
             var soError: Int32 = 0
             var len = socklen_t(MemoryLayout<Int32>.size)
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len)
             guard soError == 0 else {
-                return (false, "соединение сброшено (errno \(soError))")
+                return (false, "соединение сброшено (errno \(soError))", false)
             }
         }
-        return (true, "")
+        return (true, "", false)
     }
 
     // MARK: - HTTPS-проверка

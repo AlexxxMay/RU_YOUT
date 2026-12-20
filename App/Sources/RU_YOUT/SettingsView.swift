@@ -205,7 +205,7 @@ struct SettingsView: View {
 
     private var infoSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("RU_YOUT 0.0.8")
+            Text("RU_YOUT 0.0.9")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.secondary)
             Text("Обход глубокой инспекции пакетов (DPI). Движок: ByeDPI (MIT), адаптирован для macOS.")
@@ -256,7 +256,8 @@ struct SettingsView: View {
                 Button("Запустить проверку") {
                     diagRunning = true
                     diagReport = "Проверка…"
-                    Diagnostics.run(proxyPort: settings.proxyPort) { text in
+                    Diagnostics.run(proxyPort: settings.proxyPort,
+                                    strategy: StrategyCatalog.strategy(id: settings.strategyID).title) { text in
                         diagReport = text
                         diagRunning = false
                     }
