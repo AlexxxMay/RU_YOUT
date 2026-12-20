@@ -128,7 +128,7 @@ jobs:
           gh release create "$RELEASE_TAG" "${FILES[@]}" --draft \
             --target "$GITHUB_SHA" --title "RU_YOUT ${RELEASE_TAG#v}" \
             --notes-file RELEASE_NOTES.md
-          gh release view "$RELEASE_TAG" --json assets > release-assets.json
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > release-assets.json
           python3 - "${FILES[@]}" <<'PYTHON'
           import hashlib, json, sys
           from pathlib import Path
