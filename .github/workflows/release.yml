@@ -128,7 +128,11 @@ jobs:
           gh release create "$RELEASE_TAG" "${FILES[@]}" --draft \
             --target "$GITHUB_SHA" --title "RU_YOUT ${RELEASE_TAG#v}" \
             --notes-file RELEASE_NOTES.md
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > release-assets.json
+          # The by-tag endpoint only resolves published releases.
+          RELEASE_ID=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            | jq -r --arg tag "$RELEASE_TAG" 'select(type == "array") | .[] | select(.draft and .tag_name == $tag) | .id')
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > release-assets.json
           python3 - "${FILES[@]}" <<'PYTHON'
           import hashlib, json, sys
           from pathlib import Path
