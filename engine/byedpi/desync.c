@@ -242,6 +242,188 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
 }
 #endif
 
+#if defined(__APPLE__) && defined(FAKE_SUPPORT)
+
+#include <netinet/ip.h>
+#include <poll.h>
+
+// Fake-пакеты для macOS.
+// Linux-версия использует vmsplice/splice (страницы перезаписываются, и
+// ретрансмиссия несёт настоящие байты), Windows — TransmitFile. На macOS
+// нет ни того, ни другого, поэтому fake подделывается через raw-сокет:
+// сегмент с тем же seq и ЗАВЕДОМО НЕВЕРНОЙ контрольной суммой TCP — сервер
+// его тихо отбрасывает, а DPI читает SNI из fake. Настоящие байты уходят
+// обычным send(). Номера последовательностей узнаются probe-запросом:
+// out-of-window сегмент провоцирует challenge-ACK от сервера, где
+// ack = наша snd_nxt, seq = наша rcv_nxt.
+// Fake работает только при запуске движка от root (raw-сокет).
+
+static int raw_fd = -1;
+
+static uint16_t inet_cksum(const void *data, size_t len, uint32_t sum)
+{
+    const uint16_t *p = (const uint16_t *)data;
+    for (; len > 1; len -= 2) sum += *p++;
+    if (len) sum += *(const uint8_t *)p;
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static int raw_socket(void)
+{
+    if (raw_fd >= 0) return raw_fd;
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    if (fd < 0) {
+        uniperror("socket RAW");
+        return -1;
+    }
+    int one = 1;
+    if (setsockopt(fd, IPPROTO_IP, IP_HDRINCL, &one, sizeof(one)) < 0) {
+        uniperror("IP_HDRINCL");
+        close(fd);
+        return -1;
+    }
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    raw_fd = fd;
+    return fd;
+}
+
+struct raw_tuple {
+    struct in_addr saddr, daddr;
+    uint16_t sport, dport;
+};
+
+static int get_raw_tuple(int fd, struct raw_tuple *t)
+{
+    struct sockaddr_in a;
+    socklen_t l = sizeof(a);
+    if (getsockname(fd, (struct sockaddr *)&a, &l) < 0
+            || a.sin_family != AF_INET) return -1;
+    t->saddr = a.sin_addr;
+    t->sport = a.sin_port;
+    l = sizeof(a);
+    if (getpeername(fd, (struct sockaddr *)&a, &l) < 0
+            || a.sin_family != AF_INET) return -1;
+    t->daddr = a.sin_addr;
+    t->dport = a.sin_port;
+    return 0;
+}
+
+// Сегмент с явно заданными seq/ack. Заголовки собираются побайтово
+// (сетевой порядок), чтобы не зависеть от раскладки struct tcphdr.
+static int raw_send(const struct raw_tuple *t, uint32_t seq, uint32_t ack,
+                    const char *payload, size_t plen, uint8_t ttl, int badsum)
+{
+    int fd = raw_socket();
+    if (fd < 0) return -1;
+
+    size_t tlen = 20 + plen;
+    size_t total = 20 + tlen;
+    char *buf = calloc(1, total);
+    char *ps = calloc(1, 12 + tlen);
+    if (!buf || !ps) { free(buf); free(ps); return -1; }
+
+    // IP-заголовок
+    buf[0] = 0x45;
+    buf[2] = (char)(total >> 8);
+    buf[3] = (char)(total & 0xFF);
+    buf[6] = 0x40;                    // DF
+    buf[8] = (char)ttl;
+    buf[9] = 6;                       // TCP
+    memcpy(buf + 12, &t->saddr, 4);
+    memcpy(buf + 16, &t->daddr, 4);
+    uint16_t ipcs = inet_cksum(buf, 20, 0);
+    memcpy(buf + 10, &ipcs, 2);
+
+    // TCP-заголовок
+    char *th = buf + 20;
+    memcpy(th + 0, &t->sport, 2);
+    memcpy(th + 2, &t->dport, 2);
+    memcpy(th + 4, &seq, 4);
+    memcpy(th + 8, &ack, 4);
+    th[12] = 0x50;                    // data offset = 5 слов
+    th[13] = 0x18;                    // PSH+ACK
+    uint16_t win = htons(65535);
+    memcpy(th + 14, &win, 2);
+    if (plen) memcpy(th + 20, payload, plen);
+
+    // Контрольная сумма TCP (с псевдозаголовком)
+    memcpy(ps + 0, &t->saddr, 4);
+    memcpy(ps + 4, &t->daddr, 4);
+    ps[9] = 6;
+    uint16_t tl = htons((uint16_t)tlen);
+    memcpy(ps + 10, &tl, 2);
+    memcpy(ps + 12, th, tlen);
+    uint16_t tc = inet_cksum(ps, 12 + tlen, 0);
+    free(ps);
+    if (badsum) tc = (uint16_t)~tc;   // сервер молча отбросит этот сегмент
+    memcpy(th + 16, &tc, 2);
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr = t->daddr;
+    ssize_t s = sendto(fd, buf, total, 0,
+        (struct sockaddr *)&dst, sizeof(dst));
+    free(buf);
+    return s == (ssize_t)total ? 0 : -1;
+}
+
+// Probe: узнаём наши номера последовательностей у сервера.
+static int seq_probe(const struct raw_tuple *t,
+                     uint32_t *our_seq, uint32_t *our_ack)
+{
+    uint32_t junk_seq = htonl(0xF0000000);
+    uint32_t junk_ack = htonl(1);
+    if (raw_send(t, junk_seq, junk_ack, NULL, 0, 64, 0) < 0) return -1;
+
+    struct pollfd pfd = { raw_fd, POLLIN, 0 };
+    for (int i = 0; i < 20; i++) {
+        if (poll(&pfd, 1, 25) <= 0) continue;
+        char buf[2048];
+        ssize_t n = recv(raw_fd, buf, sizeof(buf), 0);
+        if (n < 40 || (buf[0] >> 4) != 4) continue;
+        int ihl = (buf[0] & 0x0F) * 4;
+        if (ihl < 20 || n < ihl + 20 || buf[9] != 6) continue;
+        const char *rth = buf + ihl;
+        struct in_addr saddr, daddr;
+        memcpy(&saddr, buf + 12, 4);
+        memcpy(&daddr, buf + 16, 4);
+        uint16_t sport, dport;
+        memcpy(&sport, rth + 0, 2);
+        memcpy(&dport, rth + 2, 2);
+        if (saddr.s_addr != t->daddr.s_addr || daddr.s_addr != t->saddr.s_addr
+                || sport != t->dport || dport != t->sport) continue;
+        if (rth[13] & 0x04) continue;      // RST
+        memcpy(our_seq, rth + 8, 4);       // ack сервера = наша snd_nxt
+        memcpy(our_ack, rth + 4, 4);       // seq сервера = наша rcv_nxt
+        return 0;
+    }
+    return -1;
+}
+
+static ssize_t send_fake(struct eval *val, const char *buffer,
+        long pos, const struct desync_params *opt, struct packet pkt)
+{
+    struct raw_tuple t;
+    uint32_t our_seq, our_ack;
+    if (get_raw_tuple(val->fd, &t) == 0
+            && seq_probe(&t, &our_seq, &our_ack) == 0) {
+        ssize_t flen = pkt.size - pkt.off;
+        if (flen > pos) flen = pos;
+        if (flen < 0) flen = 0;
+        uint8_t ttl = opt->ttl ? (uint8_t)opt->ttl : DEFAULT_TTL;
+        // fake: тот же seq, неверная контрольная сумма, TTL ограничен
+        raw_send(&t, our_seq, our_ack,
+            pkt.data + pkt.off, (size_t)flen, ttl, 1);
+    }
+    // Настоящие байты — всегда обычным способом (fake им не мешает:
+    // сервер отбрасывает сегмент с неверной суммой).
+    return send(val->fd, buffer, pos, 0);
+}
+
+#endif
+
 #ifdef _WIN32
 #define MAX_TF 2
 

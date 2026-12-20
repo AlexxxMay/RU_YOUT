@@ -58,13 +58,13 @@ enum StrategyCatalog {
         Strategy(
             id: "mts",
             title: "МТС (домашний)",
-            subtitle: "Для домашнего МТС/МГТС: агрессивные OOB-цепочки и разделение TLS-записей",
+            subtitle: "Для домашнего МТС/МГТС: fake-пакеты с чужим SNI + OOB-цепочки (запуск движка от root)",
             args: prologue +
-                " --oob 1+s --disoob 2+s --oob 3+s --disorder 5+s --split 8+s --tlsrec 1+s --tlsrec 3+s" +
+                " --ttl 5 --fake 1+s --split 4+s --disorder 8+s --oob 12+s --tlsrec 1+s --tlsrec 3+s" +
                 " --auto=t,r,s --auto-mode=o,s" +
-                " --disoob 1+s --split 1+s --oob 3+s --split 6+s --disoob 9+s --tlsrec 1+s" +
+                " --fake-sni www.microsoft.com --fake-tls-mod orig --fake 1+s --split 3+s --oob 6+s --tlsrec 1+s" +
                 " --auto=t,s --auto-mode=o,s" +
-                " --oob 2+s --disorder 1+s --split 3+s --oob 6+s --disoob 12+s --tlsrec 25+s --tlsminor 1"
+                " --oob 2+s --disoob 5+s --split 9+s --disorder 15+s --tlsrec 25+s --tlsminor 1"
         ),
         Strategy(
             id: "tspu",

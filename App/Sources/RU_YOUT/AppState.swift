@@ -77,36 +77,24 @@ final class AppState: ObservableObject {
             }
 
             let args = StrategyCatalog.engineArguments(settings: settings)
-            do {
-                try self.engine.start(engine: engineURL, args: args)
-            } catch {
-                self.finishStart(error: "Не удалось запустить движок: \(error.localizedDescription)")
-                return
-            }
-
-            DispatchQueue.main.async { self.statusMessage = "Ожидание запуска прокси…" }
-
-            guard EngineController.waitUntilListening(port: settings.proxyPort, timeout: 6) else {
-                self.engine.stop()
-                self.finishStart(error: "Движок не открыл порт 127.0.0.1:\(settings.proxyPort)")
-                return
-            }
+            let useDoH = settings.dnsOverHTTPS
+                && !ProxyConfigurator.dnsServers(mode: settings.dnsMode).isEmpty
 
             if settings.configureSystemProxy {
-                DispatchQueue.main.async { self.statusMessage = "Настройка сети (прокси и DNS)…" }
-                // Локальный DoH-резолвер: запросы к доменам Google/YouTube
-                // идут по HTTPS и не подменяются провайдером.
-                let useDoH = settings.dnsOverHTTPS
-                    && !ProxyConfigurator.dnsServers(mode: settings.dnsMode).isEmpty
+                // Движок запускается от root одним запросом пароля вместе с
+                // настройкой сети: права root нужны для fake-пакетов через
+                // raw-сокет (их использует стратегия «МТС (домашний)»).
+                DispatchQueue.main.async { self.statusMessage = "Настройка сети (прокси, DNS, движок)…" }
                 if useDoH, let dohURL = ProxyConfigurator.dohEndpoint(mode: settings.dnsMode) {
                     DNSServer.shared.start(
                         dohURL: dohURL,
                         fallbacks: ProxyConfigurator.dohFallbackEndpoints(mode: settings.dnsMode)
                     )
                 }
-                if !ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode, doh: useDoH) {
+                let engineCmd = ProxyConfigurator.engineLaunchCommand(engine: engineURL, args: args)
+                if !ProxyConfigurator.enable(port: settings.proxyPort, dnsMode: settings.dnsMode,
+                                             doh: useDoH, engineCommand: engineCmd) {
                     DNSServer.shared.stop()
-                    self.engine.stop()
                     self.finishStart(error: "Не удалось настроить сеть (требуется пароль администратора)")
                     return
                 }
@@ -114,6 +102,31 @@ final class AppState: ObservableObject {
                 let dnsChanged = !ProxyConfigurator.dnsServers(mode: settings.dnsMode).isEmpty
                 UserDefaults.standard.set(true, forKey: Keys.engineWasOn)
                 UserDefaults.standard.set(dnsChanged, forKey: Keys.dnsWasSet)
+
+                DispatchQueue.main.async { self.statusMessage = "Ожидание запуска прокси…" }
+                guard EngineController.waitUntilListening(port: settings.proxyPort, timeout: 10) else {
+                    _ = ProxyConfigurator.disable(restoreDNS: dnsChanged)
+                    self.proxyConfigured = false
+                    UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
+                    UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
+                    self.finishStart(error: "Движок не открыл порт 127.0.0.1:\(settings.proxyPort)")
+                    return
+                }
+            } else {
+                // Без системного прокси движок запускается от пользователя
+                // (fake-пакеты в этом режиме недоступны — для них нужен root).
+                do {
+                    try self.engine.start(engine: engineURL, args: args)
+                } catch {
+                    self.finishStart(error: "Не удалось запустить движок: \(error.localizedDescription)")
+                    return
+                }
+                DispatchQueue.main.async { self.statusMessage = "Ожидание запуска прокси…" }
+                guard EngineController.waitUntilListening(port: settings.proxyPort, timeout: 6) else {
+                    self.engine.stop()
+                    self.finishStart(error: "Движок не открыл порт 127.0.0.1:\(settings.proxyPort)")
+                    return
+                }
             }
 
             DispatchQueue.main.async { self.statusMessage = "Проверка соединения…" }

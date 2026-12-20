@@ -85,10 +85,13 @@ enum ProxyConfigurator {
     }
 
     /// Включает системный прокси (HTTP, HTTPS, SOCKS) на 127.0.0.1:port,
-    /// (по режиму) настраивает DNS-серверы и, при doh=true, направляет
+    /// (по режиму) настраивает DNS-серверы, при doh=true направляет
     /// запросы к доменам Google/YouTube на локальный DoH-резолвер
-    /// (файлы /etc/resolver → 127.0.0.1:5300).
-    static func enable(port: Int, dnsMode: String, doh: Bool = false) -> Bool {
+    /// (файлы /etc/resolver → 127.0.0.1:5300) и, если передан
+    /// engineCommand, запускает движок от root (одним запросом пароля:
+    /// движку нужны права root для fake-пакетов через raw-сокет).
+    static func enable(port: Int, dnsMode: String, doh: Bool = false,
+                       engineCommand: String? = nil) -> Bool {
         let services = listServices()
         guard !services.isEmpty else { return false }
         let dns = dnsServers(mode: dnsMode)
@@ -117,7 +120,28 @@ enum ProxyConfigurator {
             commands.append("dscacheutil -flushcache || true")
             commands.append("killall -HUP mDNSResponder || true")
         }
+        if let engineCommand = engineCommand {
+            commands.append(engineCommand)
+        }
         return run(commands.joined(separator: "\n"))
+    }
+
+    // MARK: - Движок от root
+
+    static let enginePidFile = "/tmp/ru_yout_engine.pid"
+    static let engineLogFile = "/tmp/ru_yout_engine.log"
+
+    /// Команда запуска движка от root: nohup + pidfile (для остановки).
+    /// Права root нужны для fake-пакетов (raw-сокет) — их использует, в
+    /// частности, стратегия «МТС (домашний)».
+    static func engineLaunchCommand(engine: URL, args: [String]) -> String {
+        let cmd = ([engine.path] + args).map(shellQuote).joined(separator: " ")
+        return "nohup \(cmd) > \(engineLogFile) 2>&1 & echo $! > \(enginePidFile)"
+    }
+
+    /// Остановка движка, запущенного от root (по pidfile).
+    static var engineKillCommand: String {
+        return "if [ -f \(enginePidFile) ]; then kill $(cat \(enginePidFile)) 2>/dev/null || true; rm -f \(enginePidFile); fi"
     }
 
     /// Выключает системный прокси и (опционально) возвращает DNS на
@@ -144,6 +168,8 @@ enum ProxyConfigurator {
             commands.append("dscacheutil -flushcache || true")
             commands.append("killall -HUP mDNSResponder || true")
         }
+        // Останавливаем движок (в т.ч. запущенный от root)
+        commands.append(engineKillCommand)
         return run(commands.joined(separator: "\n"))
     }
 
