@@ -29,7 +29,6 @@ enum Diagnostics {
 
         // 3. Прокси-порт слушает?
         let proxy = portListening(port: proxyPort)
-        let logTail = engineLogTail()
         lines.append("3. Прокси RU_YOUT (127.0.0.1:\(proxyPort)): "
             + (proxy.ok ? "OK — порт принимает соединения (владелец не проверен)" : "ОШИБКА — не слушает"))
 
@@ -68,13 +67,21 @@ enum Diagnostics {
         lines.append("8. Контрольный сайт example.com напрямую: "
             + (ctrl.ok ? "OK — " : "ОШИБКА — ") + ctrl.detail)
 
+        let controlViaProxy = proxy.ok ? httpCheck(
+            url: URL(string: "https://example.com/")!, viaProxy: proxyPort, timeout: 8)
+            : (ok: false, detail: "порт не слушает")
+        lines.append("9. Контрольный сайт example.com через прокси: "
+            + (controlViaProxy.ok ? "OK — " : "ОШИБКА — ") + controlViaProxy.detail)
+
+        let logTail = engineLogTail()
         lines.append("")
         lines.append("-- Хвост лога движка --")
         lines.append(logTail)
         lines.append("")
         lines.append("-- Вывод --")
         lines.append(verdict(proxy: proxy, dns: dns, logTail: logTail,
-                             tcp: tcp, viaProxy: viaProxy, direct: direct, control: ctrl))
+                             tcp: tcp, viaProxy: viaProxy, direct: direct, control: ctrl,
+                             controlViaProxy: controlViaProxy))
         return lines.joined(separator: "\n")
     }
 
@@ -168,7 +175,8 @@ enum Diagnostics {
                                 tcp: (ok: Bool, detail: String, dnsFail: Bool),
                                 viaProxy: (ok: Bool, detail: String),
                                 direct: (ok: Bool, detail: String),
-                                control: (ok: Bool, detail: String)) -> String {
+                                control: (ok: Bool, detail: String),
+                                controlViaProxy: (ok: Bool, detail: String)) -> String {
         if viaProxy.ok {
             return "Проверочный запрос YouTube через прокси RU_YOUT вернул HTTP 204. "
                 + "Если сайт не открывается в браузере, проверьте его настройки прокси."
@@ -201,6 +209,10 @@ enum Diagnostics {
         }
         if tcp.dnsFail {
             return "Системный DNS macOS не разрешает имя YouTube. Прямое TCP-соединение не проверено."
+        }
+        if control.ok && !controlViaProxy.ok {
+            return "Контрольный сайт доступен напрямую, но не через прокси (пункты 8–9). "
+                + "По этой проверке нельзя считать сбой специфичным для YouTube."
         }
         if !tcp.ok {
             return "Прямое TCP-соединение с проверенным адресом YouTube не установлено. "

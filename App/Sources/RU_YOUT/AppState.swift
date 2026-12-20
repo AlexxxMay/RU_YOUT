@@ -33,13 +33,14 @@ final class AppState: ObservableObject {
     func onAppear() {
         let wasOn = UserDefaults.standard.bool(forKey: Keys.engineWasOn)
         if wasOn {
-            // Прошлый сеанс не был корректно завершён — сбрасываем сеть без пароля.
+            // Прошлый сеанс не был корректно завершён — восстанавливаем настройки сети.
             let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
             if ProxyConfigurator.disable(restoreDNS: restoreDNS) {
                 UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
                 UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
             } else {
-                warningMessage = "Сетевые настройки не были сброшены после прошлого сеанса. Включите и выключите RU_YOUT ещё раз."
+                warningMessage = "Сетевые настройки не были сброшены после прошлого сеанса. Перезапустите приложение и подтвердите системный запрос."
+                return
             }
         }
         if settings.autoConnect && engineState == .off {
@@ -104,10 +105,14 @@ final class AppState: ObservableObject {
 
                 DispatchQueue.main.async { self.statusMessage = "Ожидание запуска прокси…" }
                 guard EngineController.waitUntilListening(port: settings.proxyPort, timeout: 10) else {
-                    _ = ProxyConfigurator.disable(restoreDNS: dnsChanged)
-                    self.proxyConfigured = false
-                    UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
-                    UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
+                    guard self.restoreSystemNetwork() else {
+                        DispatchQueue.main.async {
+                            self.engineState = .on
+                            self.statusMessage = "Отключение не завершено"
+                            self.warningMessage = "Прокси не отвечает. Повторите отключение, чтобы восстановить настройки сети."
+                        }
+                        return
+                    }
                     self.finishStart(error: "Движок не открыл порт 127.0.0.1:\(settings.proxyPort)")
                     return
                 }
@@ -163,33 +168,36 @@ final class AppState: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            self.engine.stop()
-            DNSServer.shared.stop()
-            if self.proxyConfigured {
-                let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
-                _ = ProxyConfigurator.disable(restoreDNS: restoreDNS)
-                self.proxyConfigured = false
-                UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
-                UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
+            let restored = self.restoreSystemNetwork()
+            if restored {
+                self.engine.stop()
+                DNSServer.shared.stop()
             }
             DispatchQueue.main.async {
-                self.engineState = .off
-                self.statusMessage = "Обход DPI выключен"
+                self.engineState = restored ? .off : .on
+                self.statusMessage = restored ? "Обход DPI выключен" : "Отключение не завершено"
+                if !restored {
+                    self.warningMessage = "Не удалось восстановить настройки сети. Повторите отключение и подтвердите системный запрос."
+                }
             }
         }
     }
 
-    /// Аварийное выключение при завершении приложения.
-    func shutdownForQuit() {
+    private func restoreSystemNetwork() -> Bool {
+        guard proxyConfigured else { return true }
+        let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
+        guard ProxyConfigurator.disable(restoreDNS: restoreDNS) else { return false }
+        proxyConfigured = false
+        UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
+        UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
+        return true
+    }
+
+    func shutdownForQuit() -> Bool {
+        guard engineState != .starting, restoreSystemNetwork() else { return false }
         engine.stop()
         DNSServer.shared.stop()
-        if proxyConfigured {
-            let restoreDNS = UserDefaults.standard.bool(forKey: Keys.dnsWasSet)
-            _ = ProxyConfigurator.disable(restoreDNS: restoreDNS)
-            proxyConfigured = false
-            UserDefaults.standard.set(false, forKey: Keys.engineWasOn)
-            UserDefaults.standard.set(false, forKey: Keys.dnsWasSet)
-        }
+        return true
     }
 
     // MARK: - Движок

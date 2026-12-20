@@ -14,8 +14,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        appState?.shutdownForQuit()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard appState?.shutdownForQuit() != false else {
+            let alert = NSAlert()
+            alert.messageText = "RU_YOUT пока не может завершить работу"
+            alert.informativeText = "Дождитесь завершения операции или отключите прокси с подтверждением системного запроса, затем снова выйдите из приложения."
+            alert.runModal()
+            return .terminateCancel
+        }
+        return .terminateNow
     }
 }
 

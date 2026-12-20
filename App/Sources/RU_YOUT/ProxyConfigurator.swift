@@ -97,6 +97,7 @@ enum ProxyConfigurator {
         var commands: [String] = []
         if let engineCommand {
             commands.append(engineKillCommand)
+            commands.append("if [ \"$keep_pid\" -ne 0 ]; then echo RU_YOUT_STOP_FAILED; exit 0; fi")
             commands.append("""
                 if /usr/sbin/lsof -nP -iTCP:\(port) -sTCP:LISTEN >/dev/null 2>&1; then
                     echo RU_YOUT_PORT_BUSY
@@ -151,6 +152,9 @@ enum ProxyConfigurator {
         guard result.ok else {
             return "Не удалось применить сетевые настройки: \(result.output)"
         }
+        if result.output.contains("RU_YOUT_STOP_FAILED") {
+            return "Прежний движок RU_YOUT не завершился. Прокси не перенастроен."
+        }
         if result.output.contains("RU_YOUT_PORT_BUSY") {
             return "Порт \(port) уже занят. Закройте другой экземпляр RU_YOUT или укажите свободный порт в настройках."
         }
@@ -176,22 +180,31 @@ enum ProxyConfigurator {
     /// Остановка движка, запущенного от root (по pidfile).
     static var engineKillCommand: String {
         return """
+            keep_pid=0
             if [ -f \(enginePidFile) ]; then
                 old_pid=$(/bin/cat \(enginePidFile))
-                keep_pid=0
                 case "$old_pid" in
                     ''|*[!0-9]*|0|1) ;;
                     *)
                         old_command=$(/bin/ps -p "$old_pid" -o comm= 2>/dev/null)
                         case "$old_command" in
                             byedpi|*/byedpi|ciadpi|*/ciadpi)
+                                identity=$(/bin/ps -p "$old_pid" -o lstart= -o comm= 2>/dev/null)
                                 kill "$old_pid" 2>/dev/null || true
                                 attempts=0
                                 while kill -0 "$old_pid" 2>/dev/null && [ "$attempts" -lt 30 ]; do
                                     attempts=$((attempts + 1))
                                     sleep 0.1
                                 done
-                                if kill -0 "$old_pid" 2>/dev/null; then keep_pid=1; fi
+                                if [ -n "$identity" ] && [ "$(/bin/ps -p "$old_pid" -o lstart= -o comm= 2>/dev/null)" = "$identity" ]; then
+                                    kill -KILL "$old_pid" 2>/dev/null || true
+                                    attempts=0
+                                    while [ "$attempts" -lt 20 ] && [ "$(/bin/ps -p "$old_pid" -o lstart= -o comm= 2>/dev/null)" = "$identity" ]; do
+                                        attempts=$((attempts + 1))
+                                        sleep 0.1
+                                    done
+                                    if [ "$(/bin/ps -p "$old_pid" -o lstart= -o comm= 2>/dev/null)" = "$identity" ]; then keep_pid=1; fi
+                                fi
                                 ;;
                         esac
                         ;;
@@ -208,7 +221,7 @@ enum ProxyConfigurator {
     static func disable(restoreDNS: Bool = true) -> Bool {
         let services = listServices()
         guard !services.isEmpty else { return false }
-        var commands: [String] = []
+        var commands: [String] = ["set -e"]
         for svc in services {
             let name = shellQuote(svc)
             commands.append("\(networksetupPath) -setwebproxystate \(name) off")
@@ -230,6 +243,7 @@ enum ProxyConfigurator {
         }
         // Останавливаем движок (в т.ч. запущенный от root)
         commands.append(engineKillCommand)
+        commands.append("test \"$keep_pid\" -eq 0")
         return run(commands.joined(separator: "\n"))
     }
 
