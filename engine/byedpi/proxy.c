@@ -46,9 +46,11 @@
 
 int server_fd, res_fds[RFD_COUNT];
 
+#ifndef __APPLE__
 static void on_cancel(int sig) {
     shutdown(server_fd, SHUT_RDWR);
 }
+#endif
 
 static int accept_close(int fd)
 {
@@ -1369,8 +1371,15 @@ int run(const union sockaddr_u *srv)
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         uniperror("signal SIGPIPE!");
     #endif
+    #ifdef __APPLE__
+    /* shutdown() on a listening socket did not wake the event loop on
+     * macOS. This standalone process can let the OS close all descriptors. */
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    #else
     signal(SIGINT, on_cancel);
     signal(SIGTERM, on_cancel);
+    #endif
     #ifdef SIGHUP
     signal(SIGHUP, on_hup);
     #endif

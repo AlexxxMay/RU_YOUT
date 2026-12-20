@@ -115,4 +115,7 @@ if __name__ == "__main__":
     parser.add_argument("engine_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ru-yout-smoke-") as tmp:
-        run(args.engine.resolve(), pathlib.Path(tmp), args.engine_args)
+        try:
+            run(args.engine.resolve(), pathlib.Path(tmp), args.engine_args)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            parser.exit(1, f"Proxy smoke test failed: {error}\n")
