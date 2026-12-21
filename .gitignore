@@ -1,5 +1,6 @@
 build/
 dist/
+target/
 .build/
 App/.build/
 .DS_Store

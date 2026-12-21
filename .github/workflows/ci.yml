@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (тесты + движок + smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Инструменты
+        run: |
+          rustc --version
+          cargo --version
+          gcc --version | head -1
+          python3 --version
+
+      - name: Тесты Rust
+        run: cargo test --locked
+
+      - name: Сборка движка ByeDPI
+        run: make -C engine/byedpi
+
+      - name: Smoke-прокси (локальный HTTPS через CONNECT и SOCKS5)
+        run: python3 scripts/smoke_proxy.py engine/byedpi/ciadpi
+
+  macos:
+    name: macOS (тесты + приложение + smoke)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      RU_YOUT_VERSION: "0.1.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Инструменты
+        run: |
+          sw_vers
+          rustc --version
+          cargo --version
+          clang --version | head -1
+
+      - name: Тесты Rust
+        run: cargo test --locked
+
+      - name: Сборка приложения (universal, macOS 11+)
+        run: ./scripts/build_app.sh
+
+      - name: Smoke интерфейса (окно, мост JS↔Rust, остановка)
+        run: ./build/RU_YOUT.app/Contents/MacOS/RU_YOUT --smoke-test
+
+      - name: Smoke прокси из упакованного приложения
+        run: python3 scripts/smoke_proxy.py build/RU_YOUT.app/Contents/Resources/bin/byedpi
