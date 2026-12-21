@@ -29,7 +29,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-26, macos-15-intel, macos-26-intel]
+        # Только intel-раннеры: на них подтверждена сборка universal-бинарей
+        # (обе архитектуры через lipo), а arm64-раннеры GH перегружены.
+        runner: [macos-15-intel, macos-26-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -101,7 +103,7 @@ jobs:
           BASE="RU_YOUT-$VERSION-macos-universal"
           FILES=("$BASE.dmg" "$BASE.dmg.sha256" "$BASE.zip" "$BASE.zip.sha256")
           SRC=""
-          for runner in macos-15-intel macos-26-intel macos-15 macos-26; do
+          for runner in macos-15-intel macos-26-intel; do
             d="artifacts/dist-$runner"
             if (cd "$d" && shasum -a 256 -c "$BASE.dmg.sha256" "$BASE.zip.sha256") \
                 && [ -f "$d/$BASE.dmg" ] && [ -f "$d/$BASE.zip" ]; then
