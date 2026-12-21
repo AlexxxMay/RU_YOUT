@@ -1,0 +1,154 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Тег релиза (например, v0.0.13)"
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS app (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+          xcode-select -p
+
+      - name: Build and package
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          VERSION="${RELEASE_TAG#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          run_checked() {
+            if ! "$@" > "$RUNNER_TEMP/release-step.log" 2>&1; then
+              cat "$RUNNER_TEMP/release-step.log"
+              tail -30 "$RUNNER_TEMP/release-step.log" | while IFS= read -r line; do
+                printf '::error::%s\n' "$line"
+              done
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/release-step.log"
+          }
+          export RU_YOUT_VERSION="$VERSION"
+          run_checked swift test --package-path App
+          run_checked ./scripts/build_app.sh
+          run_checked ./scripts/package.sh
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build-macos
+    if: always() && !cancelled() && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: artifacts
+
+      - name: Select and verify artifacts
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          BASE="RU_YOUT-$VERSION-macos-universal"
+          FILES=("$BASE.dmg" "$BASE.dmg.sha256" "$BASE.zip" "$BASE.zip.sha256")
+          SRC=""
+          for runner in macos-15-intel macos-26-intel macos-15 macos-26; do
+            d="artifacts/dist-$runner"
+            if (cd "$d" && shasum -a 256 -c "$BASE.dmg.sha256" "$BASE.zip.sha256") \
+                && [ -f "$d/$BASE.dmg" ] && [ -f "$d/$BASE.zip" ]; then
+              SRC="$d"
+              break
+            fi
+          done
+          [ -n "$SRC" ] || { echo "Нет полного набора проверенных файлов" >&2; exit 1; }
+          mkdir -p out
+          for file in "${FILES[@]}"; do cp "$SRC/$file" out/; done
+          echo "Контрольные суммы:"
+          cat out/*.sha256
+          # Публикуем контрольные суммы в заметках релиза
+          {
+            echo
+            echo "---"
+            echo
+            echo "### Проверенная сборка"
+            echo
+            echo "- Коммит: \`$GITHUB_SHA\`"
+            echo "- Раннер: \`${SRC#artifacts/dist-}\` ([журнал CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID))"
+            echo "- Проверены Swift-тесты, обе архитектуры, минимальная версия Mach-O, подпись распакованного приложения и монтирование DMG."
+            echo "- Воспроизведение YouTube в сети конкретного провайдера и запуск на Big Sur не проверялись."
+            echo
+            echo "### SHA256"
+            echo '```'
+            cat "$SRC"/RU_YOUT-*.sha256
+            echo '```'
+          } >> RELEASE_NOTES.md
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BASE="RU_YOUT-${RELEASE_TAG#v}-macos-universal"
+          FILES=("out/$BASE.dmg" "out/$BASE.dmg.sha256" "out/$BASE.zip" "out/$BASE.zip.sha256")
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
+            -f name="RU_YOUT ${RELEASE_TAG#v}" -F body=@RELEASE_NOTES.md \
+            -F draft=true > release-draft.json
+          RELEASE_ID=$(jq -er '.id | numbers' release-draft.json)
+          UPLOAD_URL=$(jq -er '.upload_url | split("{")[0]' release-draft.json)
+          for file in "${FILES[@]}"; do
+            gh api --method POST "$UPLOAD_URL?name=${file##*/}" \
+              -H 'Content-Type: application/octet-stream' --input "$file" >/dev/null
+          done
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > release-assets.json
+          python3 - "${FILES[@]}" <<'PYTHON'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          assets = json.load(open("release-assets.json"))["assets"]
+          expected = {}
+          for filename in sys.argv[1:]:
+              path = Path(filename)
+              expected[path.name] = (path.stat().st_size, "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest())
+          actual = {asset["name"]: (asset["size"], asset["digest"]) for asset in assets}
+          if len(assets) != len(expected) or actual != expected:
+              sys.exit("Размер или SHA256 загруженных файлов не совпадает; релиз оставлен черновиком")
+          print("Все четыре опубликованных в черновике файла совпадают с проверенной сборкой")
+          PYTHON
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false --jq .html_url

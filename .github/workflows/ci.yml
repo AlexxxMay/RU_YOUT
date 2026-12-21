@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (тесты + движок + smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Инструменты
+        run: |
+          rustc --version
+          cargo --version
+          gcc --version | head -1
+          python3 --version
+
+      - name: Тесты Rust
+        run: |
+          set -o pipefail
+          cargo test --locked 2>&1 | tee "$RUNNER_TEMP/step.log" || {
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            exit 1
+          }
+
+      - name: Сборка движка ByeDPI
+        run: |
+          set -o pipefail
+          make -C engine/byedpi 2>&1 | tee "$RUNNER_TEMP/step.log" || {
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            exit 1
+          }
+
+      - name: Smoke-прокси (локальный HTTPS через CONNECT и SOCKS5)
+        run: |
+          set -o pipefail
+          python3 scripts/smoke_proxy.py engine/byedpi/ciadpi 2>&1 | tee "$RUNNER_TEMP/step.log" || {
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            exit 1
+          }
+
+  macos:
+    name: macOS (тесты + приложение + smoke)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      RU_YOUT_VERSION: "0.1.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Инструменты
+        run: |
+          sw_vers
+          rustc --version
+          cargo --version
+          clang --version | head -1
+
+      - name: Тесты Rust
+        run: |
+          set -o pipefail
+          cargo test --locked 2>&1 | tee "$RUNNER_TEMP/step.log" || {
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            exit 1
+          }
+
+      - name: Сборка приложения (universal, macOS 11+)
+        run: |
+          set -o pipefail
+          ./scripts/build_app.sh 2>&1 | tee "$RUNNER_TEMP/step.log" || {
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            exit 1
+          }
+
+      - name: Smoke интерфейса (окно, мост JS↔Rust, остановка)
+        run: |
+          LOG="$RUNNER_TEMP/smoke.log"
+          set +e
+          ./build/RU_YOUT.app/Contents/MacOS/RU_YOUT --smoke-test > "$LOG" 2>&1
+          code=$?
+          set -e
+          echo "--- smoke log (exit=$code) ---"
+          cat "$LOG"
+          echo "--- end ---"
+          if [ "$code" -ne 0 ]; then
+            printf '::error::smoke exit=%s\n' "$code"
+            while IFS= read -r line; do printf '::error::smoke: %s\n' "$line"; done < "$LOG"
+            exit 1
+          fi
+
+      - name: Smoke прокси из упакованного приложения
+        run: |
+          set -o pipefail
+          python3 scripts/smoke_proxy.py build/RU_YOUT.app/Contents/Resources/bin/byedpi 2>&1 | tee "$RUNNER_TEMP/step.log" || {
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            exit 1
+          }
