@@ -26,7 +26,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked 2>&1 | tee "$RUNNER_TEMP/step.log" || {
-            tail -40 "$RUNNER_TEMP/step.log" | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
             exit 1
           }
 
@@ -34,7 +34,7 @@ jobs:
         run: |
           set -o pipefail
           make -C engine/byedpi 2>&1 | tee "$RUNNER_TEMP/step.log" || {
-            tail -40 "$RUNNER_TEMP/step.log" | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
             exit 1
           }
 
@@ -42,7 +42,7 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/smoke_proxy.py engine/byedpi/ciadpi 2>&1 | tee "$RUNNER_TEMP/step.log" || {
-            tail -40 "$RUNNER_TEMP/step.log" | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
             exit 1
           }
 
@@ -67,7 +67,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked 2>&1 | tee "$RUNNER_TEMP/step.log" || {
-            tail -40 "$RUNNER_TEMP/step.log" | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
             exit 1
           }
 
@@ -75,7 +75,7 @@ jobs:
         run: |
           set -o pipefail
           ./scripts/build_app.sh 2>&1 | tee "$RUNNER_TEMP/step.log" || {
-            tail -40 "$RUNNER_TEMP/step.log" | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
             exit 1
           }
 
@@ -83,7 +83,7 @@ jobs:
         run: |
           set -o pipefail
           ./build/RU_YOUT.app/Contents/MacOS/RU_YOUT --smoke-test 2>&1 | tee "$RUNNER_TEMP/step.log" || {
-            tail -40 "$RUNNER_TEMP/step.log" | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
             exit 1
           }
 
@@ -91,6 +91,6 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/smoke_proxy.py build/RU_YOUT.app/Contents/Resources/bin/byedpi 2>&1 | tee "$RUNNER_TEMP/step.log" || {
-            tail -40 "$RUNNER_TEMP/step.log" | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
             exit 1
           }
