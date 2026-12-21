@@ -6,6 +6,9 @@ name: Bootstrap Rust toolchain
 # получения тулчейна; на релизы и сборки влияния не оказывает.
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/bootstrap-toolchain.yml"
 
 permissions:
   contents: write
