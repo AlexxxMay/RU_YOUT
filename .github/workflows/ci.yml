@@ -81,11 +81,17 @@ jobs:
 
       - name: Smoke интерфейса (окно, мост JS↔Rust, остановка)
         run: |
-          set -o pipefail
-          ./build/RU_YOUT.app/Contents/MacOS/RU_YOUT --smoke-test 2>&1 | tee "$RUNNER_TEMP/step.log" || {
-            { grep -E "FAILED|panicked|^error|ОШИБКА|undefined symbol|not found|No such|failures:" "$RUNNER_TEMP/step.log" || tail -30 "$RUNNER_TEMP/step.log"; } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+          LOG="$RUNNER_TEMP/smoke.log"
+          ./build/RU_YOUT.app/Contents/MacOS/RU_YOUT --smoke-test > "$LOG" 2>&1
+          code=$?
+          echo "--- smoke log (exit=$code) ---"
+          cat "$LOG"
+          echo "--- end ---"
+          if [ "$code" -ne 0 ]; then
+            printf '::error::smoke exit=%s\n' "$code"
+            while IFS= read -r line; do printf '::error::smoke: %s\n' "$line"; done < "$LOG"
             exit 1
-          }
+          fi
 
       - name: Smoke прокси из упакованного приложения
         run: |
