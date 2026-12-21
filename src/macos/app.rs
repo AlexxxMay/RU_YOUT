@@ -11,6 +11,11 @@ static WEBVIEW: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr:
 
 /// Тик NSTimer: выполняет всё, что фоновые потоки отложили через push_pending.
 extern "C" fn ui_pump_tick(_this: Id, _sel: Sel, _timer: Id) {
+    static TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = TICKS.fetch_add(1, Ordering::SeqCst);
+    if n < 3 {
+        eprintln!("SMOKE-DIAG: pump tick #{}", n + 1);
+    }
     for js in take_pending() {
         let ptr = WEBVIEW.load(Ordering::SeqCst) as Id;
         if !ptr.is_null() {
@@ -226,7 +231,14 @@ pub fn run(smoke: bool) -> i32 {
 
         // Блокирующий цикл событий. Завершается через terminate
         // (делегат) или stop: (smoke-тест).
+        eprintln!("SMOKE-DIAG: entering run (webview={:?})", webview_id);
+        let t0 = std::time::Instant::now();
         send0::<()>(app, "run");
+        eprintln!(
+            "SMOKE-DIAG: run returned after {:?}, applied={}",
+            t0.elapsed(),
+            webview::APPLIED.load(Ordering::SeqCst)
+        );
 
         autorelease_pool_pop(pool);
 
