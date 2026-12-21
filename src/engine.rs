@@ -28,12 +28,12 @@ const SIGKILL: i32 = 9;
 /// Ищет бинарник движка: переменная окружения, затем ресурсы приложения,
 /// затем каталог бинарника (разработка).
 pub fn locate_engine() -> Option<PathBuf> {
+    // Явный оверрайд: если переменная задана — других путей не ищем
+    // (так тесты гарантируют отсутствие движка, а пользователь — свой путь).
     if let Ok(env) = std::env::var("RU_YOUT_ENGINE") {
         if !env.is_empty() {
             let path = PathBuf::from(&env);
-            if is_executable(&path) {
-                return Some(path);
-            }
+            return if is_executable(&path) { Some(path) } else { None };
         }
     }
     if let Ok(exe) = std::env::current_exe() {

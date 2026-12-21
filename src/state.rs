@@ -762,7 +762,12 @@ mod tests {
     use super::*;
 
     fn test_app() -> Arc<App> {
-        let dir = std::env::temp_dir().join(format!("ru-yout-state-{}", std::process::id()));
+        // Каталог на каждый тест (поток): тесты не делят session-флаги.
+        let dir = std::env::temp_dir().join(format!(
+            "ru-yout-state-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("RU_YOUT_CONFIG_DIR", &dir);
         App::new(Arc::new(NullUi))
@@ -771,6 +776,16 @@ mod tests {
     #[test]
     fn toggle_requires_engine_and_guards_phases() {
         let app = test_app();
+        // Детерминизм: без network-настроек root не нужен (на macOS иначе
+        // osascript показывает диалог пароля и тест зависает), а явный
+        // RU_YOUT_ENGINE с несуществующим путём исключает находку движка.
+        std::env::set_var("RU_YOUT_ENGINE", "/nonexistent/ru-yout-engine");
+        {
+            let mut inner = app.lock();
+            inner.settings.configure_system_proxy = false;
+            inner.settings.dns_mode = "off".into();
+            inner.settings.dns_over_https = false;
+        }
         assert_eq!(app.lock().phase, Phase::Off);
         // start() без движка падает в fail_start, а не зависает в Starting.
         app.start();
@@ -783,8 +798,13 @@ mod tests {
         }
         let inner = app.lock();
         assert_eq!(inner.phase, Phase::Off);
-        assert!(inner.error.as_deref().unwrap_or("").contains("Движок")
-            || inner.error.is_some(), "ожидалась ошибка: {:?}", inner.error);
+        assert!(
+            inner.error.as_deref().unwrap_or("").contains("Движок"),
+            "ожидалась ошибка про движок: {:?}",
+            inner.error
+        );
+        drop(inner);
+        std::env::remove_var("RU_YOUT_ENGINE");
     }
 
     #[test]
