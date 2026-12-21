@@ -43,7 +43,6 @@ extern "C" fn bridge_did_receive(_this: Id, _sel: Sel, _ucc: Id, message: Id) {
     unsafe {
         let body = send0::<Id>(message, "body");
         let text = rust_string(body);
-        eprintln!("SMOKE-DIAG: bridge <- {}", &text[..text.len().min(200)]);
         dispatch_action(&text);
     }
 }
@@ -195,7 +194,6 @@ impl crate::state::Ui for WebUi {
     fn push(&self, state_json: String) {
         // JS выполняется главным потоком (тик NSTimer, см. macos::app).
         let _ = &self.webview;
-        eprintln!("SMOKE-DIAG: push_state ({} байт)", state_json.len());
         push_pending(format!("window.ru_yout&&ru_yout.apply({});", state_json));
     }
 }
