@@ -119,6 +119,29 @@ pub unsafe fn send0<R: Copy>(obj: Id, name: &str) -> R {
     f(obj, selector(name))
 }
 
+/// Возврат структуры >16 байт (NSRect,32 байта): на x86_64 SysV такой
+/// возврат идёт через скрытый указатель (sret) и требует `objc_msgSend_stret`
+/// — обычный `objc_msgSend` рушит стек и падает (SIGSEGV). На arm64
+/// структуры возвращает обычный `objc_msgSend`.
+pub unsafe fn send0_rect(obj: Id, name: &str) -> NSRect {
+    #[cfg(target_arch = "x86_64")]
+    {
+        extern "C" {
+            fn objc_msgSend_stret();
+        }
+        let f: extern "C" fn(*mut NSRect, Id, Sel) =
+            std::mem::transmute(objc_msgSend_stret as *const () as usize);
+        let mut out = std::mem::MaybeUninit::<NSRect>::uninit();
+        f(out.as_mut_ptr(), obj, selector(name));
+        out.assume_init()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = name;
+        send0(obj, name)
+    }
+}
+
 pub unsafe fn send1<R: Copy>(obj: Id, name: &str, a: Id) -> R {
     let f: extern "C" fn(Id, Sel, Id) -> R = std::mem::transmute(objc_msgSend as *const () as usize);
     f(obj, selector(name), a)

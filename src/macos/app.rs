@@ -172,7 +172,7 @@ pub fn run(smoke: bool) -> i32 {
 
         let win = create_window();
         let content: Id = send0(win, "contentView");
-        let bounds: NSRect = send0(content, "bounds");
+        let bounds: NSRect = send0_rect(content, "bounds");
 
         // Состояние приложения создаётся ДО загрузки HTML: сообщение
         // «ready» из JS сразу получит ответ.
