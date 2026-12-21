@@ -16,20 +16,24 @@ echo "==> Сборка приложения (cargo, universal, macOS 11+)"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 export RU_YOUT_VERSION="$VERSION"
 
+# Архитектура macOS (arm64) → цель Rust (aarch64).
 for arch in x86_64 arm64; do
-    target="${arch}-apple-darwin"
+    case "$arch" in
+        x86_64) rust_target="x86_64-apple-darwin" ;;
+        arm64) rust_target="aarch64-apple-darwin" ;;
+    esac
     if command -v rustup >/dev/null 2>&1; then
-        rustup target list --installed 2>/dev/null | grep -q "^${target}$" \
-            || rustup target add "$target"
+        rustup target list --installed 2>/dev/null | grep -q "^${rust_target}$" \
+            || rustup target add "$rust_target"
     fi
-    echo "==> cargo build --release --target $target"
-    cargo build --release --locked --target "$target"
+    echo "==> cargo build --release --target $rust_target"
+    cargo build --release --locked --target "$rust_target"
 done
 
 mkdir -p build/universal
 lipo -create \
     target/x86_64-apple-darwin/release/"$APP_NAME" \
-    target/arm64-apple-darwin/release/"$APP_NAME" \
+    target/aarch64-apple-darwin/release/"$APP_NAME" \
     -output "build/universal/$APP_NAME"
 APP_BIN="build/universal/$APP_NAME"
 chmod 755 "$APP_BIN"
