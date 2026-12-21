@@ -67,8 +67,9 @@ fn dispatch_action(text: &str) {
         }
         "applied" => {
             APPLIED.store(true, Ordering::SeqCst);
+            // Обработчик сообщений приходит на главном потоке.
             if SMOKE.load(Ordering::SeqCst) {
-                post_to_main(stop_run_loop);
+                stop_run_loop();
             }
         }
         "toggle" => app.toggle(),
@@ -191,11 +192,9 @@ impl WebUi {
 
 impl crate::state::Ui for WebUi {
     fn push(&self, state_json: String) {
-        let wv = SendId(self.webview);
-        let js = format!("window.ru_yout&&ru_yout.apply({});", state_json);
-        post_to_main(move || unsafe {
-            wv.evaluate_js(&js);
-        });
+        // JS выполняется главным потоком (тик NSTimer, см. macos::app).
+        let _ = &self.webview;
+        push_pending(format!("window.ru_yout&&ru_yout.apply({});", state_json));
     }
 }
 

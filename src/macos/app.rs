@@ -6,6 +6,19 @@ use crate::state::App;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+/// Вебвью для тика насоса состояния (главный поток).
+static WEBVIEW: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Тик NSTimer: выполняет всё, что фоновые потоки отложили через push_pending.
+extern "C" fn ui_pump_tick(_this: Id, _sel: Sel, _timer: Id) {
+    for js in take_pending() {
+        let ptr = WEBVIEW.load(Ordering::SeqCst) as Id;
+        if !ptr.is_null() {
+            unsafe { SendId(ptr).evaluate_js(&js) };
+        }
+    }
+}
+
 const WINDOW_WIDTH: f64 = 460.0;
 const WINDOW_HEIGHT: f64 = 640.0;
 const HTML: &str = include_str!("../../assets/app.html");
@@ -168,6 +181,33 @@ pub fn run(smoke: bool) -> i32 {
         let ui = WebUi::new(webview_id);
         let app_state = App::new(ui);
         webview::set_app(&app_state);
+        WEBVIEW.store(webview_id as *mut (), Ordering::SeqCst);
+
+        // Насос состояния: 20 раз в секунду разбираем очередь push_pending.
+        // Таймер живёт в run loop главного потока (общие режимы — работает
+        // и во время отслеживания меню).
+        let pump_cls = register_class(
+            "RU_YOUTUiPump",
+            "NSObject",
+            &[("tick:", ui_pump_tick as Imp, "v@:@")],
+        );
+        let pump: Id = send0(pump_cls, "new");
+        let timer: Id = send_timer(
+            class("NSTimer"),
+            "timerWithTimeInterval:target:selector:userInfo:repeats:",
+            0.05,
+            pump,
+            selector("tick:"),
+            std::ptr::null_mut(),
+            1,
+        );
+        let run_loop: Id = send0(class("NSRunLoop"), "currentRunLoop");
+        send2::<()>(
+            run_loop,
+            "addTimer:forMode:",
+            timer,
+            ns_string("kCFRunLoopCommonModes"),
+        );
 
         send1::<()>(content, "addSubview:", webview_id);
         send1::<()>(win, "makeKeyAndOrderFront:", std::ptr::null_mut());

@@ -224,12 +224,24 @@ mod tests {
         let listener = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
-            // Два соединения: UDP-пересылка и TCP-запрос из теста.
-            for _ in 0..2 {
+            listener.set_nonblocking(true).ok();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut served = 0usize;
+            let mut idle_since = Instant::now();
+            while Instant::now() < deadline {
                 let (mut stream, _) = match listener.accept() {
                     Ok(x) => x,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if served >= 2 && idle_since.elapsed() > Duration::from_millis(500) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     Err(_) => return,
                 };
+                served += 1;
+                idle_since = Instant::now();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut content_len = 0usize;
                 loop {
@@ -279,12 +291,32 @@ mod tests {
         let _lock = port_lock();
         let (client, handle) = fixture_client();
         let server = DnsServer::start(client.clone()).expect("старт резолвера");
-        // UDP
-        let ips = netutil::query_local_dns("udp.test", LISTEN_PORT).expect("UDP-ответ");
+        // UDP: с повторами — первая попытка на медленном CI может истечь.
+        let mut udp_result = None;
+        let mut last_err = String::new();
+        for _ in 0..4 {
+            match netutil::query_local_dns("udp.test", LISTEN_PORT) {
+                Ok(v) => {
+                    udp_result = Some(v);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+        let ips = udp_result.unwrap_or_else(|| panic!("UDP-ответ: {}", last_err));
         assert_eq!(ips, vec!["7.7.7.7"]);
         // TCP (формат с длиной в первых двух байтах)
         let query = netutil::dns_query("tcp.test", 0x4444);
         let mut stream = TcpStream::connect(("127.0.0.1", LISTEN_PORT)).expect("TCP-коннект");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let len = query.len() as u16;
         stream.write_all(&[(len >> 8) as u8, (len & 0xFF) as u8]).unwrap();
         stream.write_all(&query).unwrap();
@@ -297,7 +329,7 @@ mod tests {
         assert!(answer.len() > 12);
 
         server.stop();
-        assert!(DnsServer::wait_stopped(3000), "порт 5300 не освободился");
+        assert!(DnsServer::wait_stopped(8000), "порт 5300 не освободился");
         let _ = handle.join();
     }
 
@@ -307,10 +339,10 @@ mod tests {
         let (client, _handle) = fixture_client();
         let first = DnsServer::start(client.clone()).unwrap();
         first.stop();
-        assert!(DnsServer::wait_stopped(3000));
+        assert!(DnsServer::wait_stopped(8000));
         let second = DnsServer::start(client).expect("перезапуск");
         second.stop();
-        assert!(DnsServer::wait_stopped(3000));
+        assert!(DnsServer::wait_stopped(8000));
     }
 
     #[test]

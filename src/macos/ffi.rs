@@ -8,11 +8,13 @@
 //!     соответствуют C ABI обеих архитектур.
 //!
 //! Доступ к объектам Cocoa разрешён только с главного потока (run loop);
-//! фоновые потоки пересылают работы через `post_to_main`.
+//! фоновые потоки откладывают работу в очередь `push_pending`, которую
+//! главный поток разбирает тиком NSTimer.
 
 #![allow(non_camel_case_types)]
 
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 pub type Id = *mut c_void;
@@ -82,13 +84,20 @@ extern "C" {
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
-extern "C" {
-    fn dispatch_get_main_queue() -> *mut c_void;
-    fn dispatch_async_f(
-        queue: *mut c_void,
-        context: *mut c_void,
-        work: Option<extern "C" fn(*mut c_void)>,
-    );
+// Очередь JavaScript-фрагментов, ждущих главного потока: избавляемся от
+// прямых вызовов dispatch_* (их разрешение для x86_64 ненадёжно), состояние
+// «прокачивает» NSTimer в главном run loop (см. macos::app).
+static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Отложить выполнение JS до ближайшего тика главного цикла.
+pub fn push_pending(js: String) {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(js);
+}
+
+/// Забрать всё отложенное (вызывать только на главном потоке).
+pub fn take_pending() -> Vec<String> {
+    let mut q = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *q)
 }
 
 pub fn class(name: &str) -> Id {
@@ -141,6 +150,21 @@ pub unsafe fn send_sel<R: Copy>(obj: Id, name: &str, action: Sel) -> R {
     f(obj, selector(name), action)
 }
 
+/// Вызов с аргументами (f64, Id, Sel, Id, u8) — конструкторы NSTimer.
+pub unsafe fn send_timer<R: Copy>(
+    obj: Id,
+    name: &str,
+    interval: f64,
+    target: Id,
+    action: Sel,
+    info: Id,
+    repeats: u8,
+) -> R {
+    let f: extern "C" fn(Id, Sel, f64, Id, Sel, Id, u8) -> R =
+        std::mem::transmute(objc_msgSend as *const () as usize);
+    f(obj, selector(name), interval, target, action, info, repeats)
+}
+
 pub unsafe fn send_rect<R: Copy>(obj: Id, name: &str, rect: NSRect, a: Id) -> R {
     let f: extern "C" fn(Id, Sel, NSRect, Id) -> R = std::mem::transmute(objc_msgSend as *const () as usize);
     f(obj, selector(name), rect, a)
@@ -179,24 +203,6 @@ pub unsafe fn rust_string(obj: Id) -> String {
         return String::new();
     }
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
-}
-
-// ---------------------------------------------------------------------------
-// Задачи на главном потоке
-// ---------------------------------------------------------------------------
-
-extern "C" fn main_trampoline(context: *mut c_void) {
-    let boxed: Box<Box<dyn FnOnce() + Send>> = unsafe { Box::from_raw(context as *mut _) };
-    (*boxed)();
-}
-
-/// Ставит работу в очередь главного потока (run loop приложения).
-pub fn post_to_main(work: impl FnOnce() + Send + 'static) {
-    let inner: Box<dyn FnOnce() + Send> = Box::new(work);
-    let raw = Box::into_raw(Box::new(inner)) as *mut c_void;
-    unsafe {
-        dispatch_async_f(dispatch_get_main_queue(), raw, Some(main_trampoline));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +258,11 @@ mod tests {
     }
 
     #[test]
-    fn post_to_main_runs_work() {
-        // На Linux модуль недоступен (cfg), тест компилируется только на macOS.
+    fn pending_queue_roundtrip() {
+        push_pending("alpha".into());
+        push_pending("beta".into());
+        let items = take_pending();
+        assert_eq!(items, vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(take_pending().is_empty());
     }
 }
