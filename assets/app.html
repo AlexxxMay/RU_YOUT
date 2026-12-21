@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; form-action 'none'">
+<title>RU_YOUT</title>
+<style>
+  :root {
+    --bg: #f2f2f4;
+    --panel: #ffffff;
+    --text: #1c1c1e;
+    --secondary: #6e6e73;
+    --border: #d2d2d7;
+    --red: #d1292f;
+    --orange: #c76b1e;
+    --green: #1f9d4a;
+    --accent: #0a6cff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1c1c1e;
+      --panel: #2c2c2e;
+      --text: #f5f5f7;
+      --secondary: #98989d;
+      --border: #48484a;
+      --accent: #3f8dff;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    overflow: hidden;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  #app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* ---------- Шапка ---------- */
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 18px 6px;
+  }
+  .brand { font-size: 15px; font-weight: 600; color: var(--secondary); letter-spacing: .4px; }
+  .icon-btn {
+    background: none; border: none; cursor: pointer; color: var(--secondary);
+    font-size: 18px; width: 30px; height: 30px; border-radius: 8px;
+  }
+  .icon-btn:hover { background: rgba(128,128,128,.15); }
+
+  /* ---------- Главный экран ---------- */
+  main { flex: 1; display: flex; flex-direction: column; justify-content: center;
+         padding: 0 22px; gap: 16px; }
+  #power {
+    height: 104px; border: none; border-radius: 20px; cursor: pointer;
+    font-size: 25px; font-weight: 700; color: #fff; letter-spacing: .5px;
+    transition: background .2s, box-shadow .2s, transform .05s;
+  }
+  #power:active { transform: scale(.985); }
+  #power.off     { background: var(--red);    box-shadow: 0 8px 18px rgba(209,41,47,.35); }
+  #power.starting{ background: var(--orange); box-shadow: 0 8px 18px rgba(199,107,30,.35); cursor: default; }
+  #power.on      { background: var(--green);  box-shadow: 0 8px 18px rgba(31,157,74,.35); }
+  #power.warn    { background: var(--orange); box-shadow: 0 8px 18px rgba(199,107,30,.35); }
+
+  .status-block { min-height: 76px; text-align: center; display: flex;
+                  flex-direction: column; gap: 7px; padding: 0 6px; }
+  #status { font-size: 13.5px; color: var(--secondary); line-height: 1.35; }
+  #warning { font-size: 12px; color: #c76b1e; line-height: 1.35; display: none; }
+  #error   { font-size: 12px; color: var(--red);   line-height: 1.35; display: none; }
+
+  footer {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 18px 12px; font-size: 10.5px; color: var(--secondary);
+  }
+  footer a, .link { color: var(--accent); text-decoration: none; cursor: pointer; }
+  footer a:hover, .link:hover { text-decoration: underline; }
+
+  /* ---------- Панели настроек/диагностики ---------- */
+  .view {
+    position: absolute; inset: 0; background: var(--bg);
+    display: none; flex-direction: column; z-index: 10;
+  }
+  .view.open { display: flex; }
+  .view-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 18px 8px;
+  }
+  .view-title { font-size: 16px; font-weight: 600; }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel); color: var(--text);
+    border-radius: 8px; padding: 6px 14px; font-size: 13px; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--secondary); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.ghost { background: none; border: none; color: var(--accent); }
+
+  .scroll { flex: 1; overflow-y: auto; padding: 4px 18px 18px; }
+  .section { background: var(--panel); border: 1px solid var(--border);
+             border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+  .section h3 {
+    font-size: 11.5px; font-weight: 600; color: var(--secondary);
+    text-transform: uppercase; letter-spacing: .5px; margin-bottom: 10px;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between;
+         gap: 12px; padding: 6px 0; font-size: 13.5px; }
+  .row.col { flex-direction: column; align-items: stretch; gap: 4px; }
+  .row .sub { font-size: 11px; color: var(--secondary); line-height: 1.35; }
+  .hint { font-size: 11px; color: var(--secondary); line-height: 1.4; margin-top: 6px; }
+  select, input[type="number"], textarea {
+    font-family: inherit; font-size: 13px; color: var(--text);
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 5px 8px;
+  }
+  select:focus, input:focus, textarea:focus { outline: 1px solid var(--accent); }
+  input[type="number"] { width: 92px; text-align: right; }
+  input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+  textarea {
+    width: 100%; min-height: 92px; resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    -webkit-user-select: text; user-select: text;
+  }
+  .strategy-sub { font-size: 11.5px; color: var(--secondary); line-height: 1.4;
+                  margin-top: 6px; min-height: 16px; }
+  #strategy { width: 100%; }
+
+  .info-line { font-size: 12px; color: var(--secondary); line-height: 1.5; }
+  .info-line strong { color: var(--text); font-weight: 600; }
+
+  /* ---------- Диагностика ---------- */
+  .diag-desc { font-size: 11.5px; color: var(--secondary); line-height: 1.45;
+               padding: 0 18px 8px; }
+  .diag-actions { display: flex; gap: 8px; padding: 0 18px 10px; }
+  #diag-report {
+    flex: 1; margin: 0 18px 18px; padding: 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+    overflow-y: auto; -webkit-user-select: text; user-select: text;
+    color: var(--text);
+  }
+</style>
+</head>
+<body>
+
+<!-- ============ Главный экран ============ -->
+<div id="app">
+  <header>
+    <span class="brand">RU_YOUT</span>
+    <button class="icon-btn" id="gear" title="Настройки" aria-label="Настройки">⚙</button>
+  </header>
+  <main>
+    <button id="power" class="off">ВКЛЮЧИТЬ</button>
+    <div class="status-block">
+      <div id="status">Обход DPI выключен</div>
+      <div id="warning"></div>
+      <div id="error"></div>
+    </div>
+  </main>
+  <footer>
+    <span id="version">Версия —</span>
+    <a href="#" id="gh-footer">github.com/AlexxxMay/RU_YOUT</a>
+  </footer>
+</div>
+
+<!-- ============ Настройки ============ -->
+<div class="view" id="view-settings">
+  <div class="view-header">
+    <span class="view-title">Настройки</span>
+    <button class="btn" id="settings-done">Готово</button>
+  </div>
+  <div class="scroll">
+    <div class="section">
+      <h3>Стратегия обхода DPI</h3>
+      <select id="strategy"></select>
+      <div class="strategy-sub" id="strategy-sub"></div>
+    </div>
+
+    <div class="section">
+      <h3>Соединение</h3>
+      <div class="row">
+        <span>Порт прокси</span>
+        <input type="number" id="port" min="1" max="65535" step="1">
+      </div>
+      <div class="row col">
+        <label class="row" style="padding:0">
+          <span>Настраивать системный прокси<span class="sub" style="display:block">Потребуется пароль администратора</span></span>
+          <input type="checkbox" id="sysproxy">
+        </label>
+      </div>
+      <div class="row col">
+        <label class="row" style="padding:0">
+          <span>Только IPv4<span class="sub" style="display:block">Часто помогает, когда видео не грузятся по IPv6</span></span>
+          <input type="checkbox" id="ipv4">
+        </label>
+      </div>
+      <div class="row">
+        <span>DNS-серверы</span>
+        <select id="dns-mode">
+          <option value="off">Не менять</option>
+          <option value="cloudflare">Cloudflare 1.1.1.1</option>
+          <option value="google">Google 8.8.8.8</option>
+          <option value="yandex">Яндекс 77.88.8.8</option>
+        </select>
+      </div>
+      <div class="row col" id="doh-row">
+        <label class="row" style="padding:0">
+          <span>DNS over HTTPS (защита от подмены)<span class="sub" style="display:block">Запросы идут по HTTPS — провайдер не подменит адреса. Помогает на домашнем интернете (МТС, Ростелеком)</span></span>
+          <input type="checkbox" id="doh">
+        </label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="autoconnect"> Автоматически подключаться при запуске</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="autologin"> Запускать RU_YOUT при входе в macOS</label>
+      </div>
+    </div>
+
+    <div class="section">
+      <h3>Аргументы движка (ВНУТРЕННЕЕ)</h3>
+      <textarea id="args" spellcheck="false"></textarea>
+      <div class="hint">Изменение аргументов переключает стратегию на «Пользовательская».
+        Значения с пробелами указывайте в кавычках: --hosts ':youtube.com googlevideo.com'.</div>
+    </div>
+
+    <div class="section">
+      <h3>О приложении</h3>
+      <div class="info-line"><strong id="info-version">RU_YOUT</strong></div>
+      <div class="info-line">Обход глубокой инспекции пакетов (DPI). Движок: ByeDPI (MIT),
+        адаптирован для macOS. Требуется macOS 11+.</div>
+      <div class="info-line" style="margin-top:6px">
+        <a href="#" class="link" id="gh-settings">github.com/AlexxxMay/RU_YOUT</a></div>
+      <div style="margin-top:10px">
+        <button class="btn" id="open-diag">Диагностика соединения…</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Диагностика ============ -->
+<div class="view" id="view-diag">
+  <div class="view-header">
+    <button class="btn ghost" id="diag-back">← Настройки</button>
+    <span class="view-title" style="font-size:14px">Диагностика</span>
+    <button class="btn" id="diag-done">Готово</button>
+  </div>
+  <div class="diag-desc">Проверяет DNS, движок обхода и соединение с YouTube —
+    напрямую и через прокси. Результат приложите к обращению.</div>
+  <div class="diag-actions">
+    <button class="btn primary" id="diag-run">Запустить проверку</button>
+    <button class="btn" id="diag-copy" disabled>Скопировать</button>
+  </div>
+  <div id="diag-report">Нажмите «Запустить проверку».</div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var last = null;        // последнее состояние от приложения
+  var booted = false;     // первый apply отправлен
+  var strategies = [];    // каталог стратегий из состояния
+  var argsTimer = null;
+  var prevDiag = "";
+
+  function post(obj) {
+    try { window.webkit.messageHandlers.bridge.postMessage(JSON.stringify(obj)); }
+    catch (e) { /* мост недоступен (открытие вне приложения) */ }
+  }
+
+  function $(id) { return document.getElementById(id); }
+
+  function save(patch) {
+    if (!last) return;
+    var st = {};
+    var base = last.settings || {};
+    for (var k in base) st[k] = base[k];
+    for (var k2 in patch) st[k2] = patch[k2];
+    post({ a: "save", settings: st });
+  }
+
+  function strategyById(id) {
+    for (var i = 0; i < strategies.length; i++) if (strategies[i].id === id) return strategies[i];
+    return strategies[0] || null;
+  }
+
+  function fillStrategies() {
+    var sel = $("strategy");
+    if (!strategies.length) return;
+    if (sel.options.length === strategies.length) return;
+    sel.innerHTML = "";
+    for (var i = 0; i < strategies.length; i++) {
+      var o = document.createElement("option");
+      o.value = strategies[i].id;
+      o.textContent = strategies[i].title;
+      sel.appendChild(o);
+    }
+  }
+
+  function setPower(phase, warning) {
+    var btn = $("power");
+    btn.className = "off";
+    btn.disabled = false;
+    if (phase === "starting") {
+      btn.className = "starting"; btn.disabled = true; btn.textContent = "ПОДКЛЮЧЕНИЕ…";
+    } else if (phase === "on") {
+      if (warning) { btn.className = "warn"; btn.textContent = "ОТКЛЮЧИТЬ"; }
+      else { btn.className = "on"; btn.textContent = "ВЫ В СЕТИ"; }
+    } else {
+      btn.className = "off"; btn.textContent = "ВКЛЮЧИТЬ";
+    }
+  }
+
+  function apply(s) {
+    if (!s || typeof s !== "object") return;
+    last = s;
+    if (s.strategies && s.strategies.length) { strategies = s.strategies; fillStrategies(); }
+
+    setPower(s.phase, s.warning);
+
+    $("status").textContent = s.status || "";
+    var w = $("warning");
+    if (s.warning) { w.textContent = s.warning; w.style.display = "block"; }
+    else { w.textContent = ""; w.style.display = "none"; }
+    var e = $("error");
+    if (s.error) { e.textContent = s.error; e.style.display = "block"; }
+    else { e.textContent = ""; e.style.display = "none"; }
+
+    $("version").textContent = "Версия " + (s.v || "—");
+    $("info-version").textContent = "RU_YOUT " + (s.v || "");
+
+    var st = s.settings || {};
+    var strat = strategyById(st.strategy);
+    $("strategy").value = st.strategy || "auto";
+    $("strategy-sub").textContent = strat ? strat.subtitle : "";
+
+    // Не перетираем поля, в которых пользователь сейчас печатает.
+    if (document.activeElement !== $("port")) $("port").value = st.proxy_port || 2080;
+    $("sysproxy").checked = !!st.configure_system_proxy;
+    $("ipv4").checked = !!st.ipv4_only;
+    $("dns-mode").value = st.dns_mode || "off";
+    $("doh-row").style.display = (st.dns_mode && st.dns_mode !== "off") ? "" : "none";
+    $("doh").checked = !!st.dns_over_https;
+    $("autoconnect").checked = !!st.auto_connect;
+    $("autologin").checked = !!st.launch_at_login;
+    if (document.activeElement !== $("args")) $("args").value = st.custom_args || "";
+
+    // Диагностика
+    var diag = s.diag || { state: "idle", report: "" };
+    $("diag-run").disabled = diag.state === "running";
+    $("diag-run").textContent = diag.state === "running" ? "Проверка…" : "Запустить проверку";
+    if (diag.state === "running" && prevDiag !== "running") {
+      $("diag-report").textContent = "Проверка…";
+    } else if (diag.state === "done" && diag.report) {
+      $("diag-report").textContent = diag.report;
+      $("diag-copy").disabled = !diag.report;
+    }
+    prevDiag = diag.state;
+
+    if (!booted) { booted = true; post({ a: "applied" }); }
+  }
+
+  window.ru_yout = { apply: apply };
+
+  // ---------- Обработчики ----------
+  $("power").addEventListener("click", function () { post({ a: "toggle" }); });
+  $("gear").addEventListener("click", function () { $("view-settings").classList.add("open"); });
+  $("settings-done").addEventListener("click", function () { $("view-settings").classList.remove("open"); });
+  $("open-diag").addEventListener("click", function () {
+    $("view-settings").classList.remove("open");
+    $("view-diag").classList.add("open");
+  });
+  $("diag-back").addEventListener("click", function () {
+    $("view-diag").classList.remove("open");
+    $("view-settings").classList.add("open");
+  });
+  $("diag-done").addEventListener("click", function () { $("view-diag").classList.remove("open"); });
+
+  $("strategy").addEventListener("change", function () {
+    post({ a: "select_strategy", id: this.value });
+  });
+
+  $("port").addEventListener("change", function () {
+    var v = parseInt(this.value, 10);
+    if (!(v >= 1 && v <= 65535)) {
+      // Недопустимый порт — вернуть последнее валидное значение.
+      this.value = (last && last.settings) ? last.settings.proxy_port : 2080;
+      return;
+    }
+    save({ proxy_port: v });
+  });
+
+  $("sysproxy").addEventListener("change", function () { save({ configure_system_proxy: this.checked }); });
+  $("ipv4").addEventListener("change", function () { save({ ipv4_only: this.checked }); });
+  $("dns-mode").addEventListener("change", function () { save({ dns_mode: this.value }); });
+  $("doh").addEventListener("change", function () { save({ dns_over_https: this.checked }); });
+  $("autoconnect").addEventListener("change", function () { save({ auto_connect: this.checked }); });
+  $("autologin").addEventListener("change", function () { save({ launch_at_login: this.checked }); });
+
+  $("args").addEventListener("input", function () {
+    var text = this.value;
+    if (argsTimer) clearTimeout(argsTimer);
+    argsTimer = setTimeout(function () { post({ a: "edit_args", text: text }); }, 400);
+  });
+
+  $("diag-run").addEventListener("click", function () { post({ a: "diag" }); });
+  $("diag-copy").addEventListener("click", function () {
+    if (last && last.diag && last.diag.report) post({ a: "copy", text: last.diag.report });
+  });
+
+  function openGithub(ev) { ev.preventDefault(); post({ a: "open_github" }); }
+  $("gh-footer").addEventListener("click", openGithub);
+  $("gh-settings").addEventListener("click", openGithub);
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") {
+      if ($("view-diag").classList.contains("open")) $("view-diag").classList.remove("open");
+      else if ($("view-settings").classList.contains("open")) $("view-settings").classList.remove("open");
+    }
+  });
+
+  // Готовы к состоянию — сообщаем приложению.
+  post({ a: "ready" });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+[package]
+name = "ru-yout"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "BSD-3-Clause"
+description = "RU_YOUT — обход глубокой инспекции пакетов (DPI) для YouTube на macOS"
+repository = "https://github.com/AlexxxMay/RU_YOUT"
+
+[[bin]]
+name = "RU_YOUT"
+path = "src/main.rs"
+
+[profile.release]
+strip = true
+panic = "abort"
