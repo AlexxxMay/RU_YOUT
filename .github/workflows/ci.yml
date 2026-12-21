@@ -82,8 +82,10 @@ jobs:
       - name: Smoke интерфейса (окно, мост JS↔Rust, остановка)
         run: |
           LOG="$RUNNER_TEMP/smoke.log"
+          set +e
           ./build/RU_YOUT.app/Contents/MacOS/RU_YOUT --smoke-test > "$LOG" 2>&1
           code=$?
+          set -e
           echo "--- smoke log (exit=$code) ---"
           cat "$LOG"
           echo "--- end ---"
