@@ -556,9 +556,9 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
             // SYN-ACK, снятый дренажем другого fake-а, — уже в кольце.
             for (int i = 0; i < SYN_RING_N; i++) {
                 struct seq_entry *r = &syn_ring[i];
-                if (r->valid && r->saddr == t->saddr.s_addr
-                        && r->daddr == t->daddr.s_addr
-                        && r->sport == t->sport && r->dport == t->dport) {
+                if (r->valid && r->saddr == t.saddr.s_addr
+                        && r->daddr == t.daddr.s_addr
+                        && r->sport == t.sport && r->dport == t.dport) {
                     e = seq_slot(&t);
                     e->our_seq = r->our_seq;
                     e->our_ack = r->our_ack;
