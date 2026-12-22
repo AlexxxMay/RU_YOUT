@@ -1,0 +1,50 @@
+name: Auto-rerun (дефицит macOS-раннеров)
+
+# GitHub периодически не может выдать macOS-раннер: джоба отменяется
+# примерно через 15 минут без единого шага ("The job was not acquired by
+# Runner of type hosted"). Перезапускаем ТАКИЕ падения автоматически —
+# только если ни одна упавшая джоба не начиналась (шагов =0), чтобы
+# настоящие ошибки сборки никогда не скрывались. Лимит — по run_attempt.
+on:
+  workflow_run:
+    workflows: [CI, Build and Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  capacity-rerun:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    steps:
+      - name: Рерун, если падение только из-за отсутствия раннера
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.run_attempt')
+          if [ "$attempt" -ge 8 ]; then
+            echo "Достигнут лимит попыток ($attempt) — не перезапускаем."
+            exit 0
+          fi
+          report=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=50" \
+            --jq '[
+              .jobs[]
+              | select(.conclusion == "failure" or .conclusion == "cancelled")
+              | {steps: (.steps | length)}
+            ] as $failed
+            | {
+                failed: ($failed | length),
+                never_started: ([$failed[] | select(.steps == 0)] | length)
+              }')
+          failed=$(printf '%s' "$report" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["failed"])')
+          never=$(printf '%s' "$report" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["never_started"])')
+          echo "упавших джоб: $failed, из них без единого шага: $never"
+          if [ "$failed" -gt 0 ] && [ "$failed" -eq "$never" ]; then
+            echo "Все падения — джобы без раннера (емкость macOS). Перезапуск..."
+            gh run rerun "$RUN_ID" --failed
+          else
+            echo "Есть реально выполнявшиеся падения — перезапуск не делаем."
+          fi

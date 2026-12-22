@@ -27,13 +27,21 @@ pub fn run(proxy_port: u16, strategy_title: &str) -> String {
 
     // 3. Прокси-порт слушает?
     let proxy = port_listening(proxy_port);
+    let owner = if proxy.0 {
+        netutil::port_owner(proxy_port)
+    } else {
+        None
+    };
     lines.push(format!(
         "3. Прокси RU_YOUT (127.0.0.1:{}): {}",
         proxy_port,
         if proxy.0 {
-            "OK — порт принимает соединения (владелец не проверен)"
+            match owner {
+                Some(o) => format!("OK — порт принимает соединения (владелец: {})", o),
+                None => "OK — порт принимает соединения (владелец не проверен)".to_string(),
+            }
         } else {
-            "ОШИБКА — не слушает"
+            "ОШИБКА — не слушает".to_string()
         }
     ));
 
@@ -154,25 +162,35 @@ fn engine_log_summary() -> String {
         Ok(t) => t,
         Err(_) => return "лог запуска системного движка недоступен".to_string(),
     };
-    let relay_active = text.contains("dns-relay: UDP");
+    let relay_ok = text.contains("dns-relay: UDP");
+    let relay_fail = text.contains("dns-relay: bind");
     let fake_sent = text
         .lines()
         .filter(|l| l.contains("fake:") && l.contains("отправлен"))
         .count();
-    let fake_skip = text.contains("probe не получил");
+    let no_seq = text.contains("нет seq/ack");
     let raw_fail = text.contains("raw-сегмент не отправлен");
+    let sniffer = text
+        .lines()
+        .find(|l| l.contains("sniffer:"))
+        .map(|l| l.trim().to_string());
     let not_resolved = text.lines().filter(|l| l.contains("not resolved")).count();
 
     let mut parts: Vec<String> = Vec::new();
-    parts.push(if relay_active {
+    parts.push(if relay_ok {
         "DNS-релей активен (root)".to_string()
+    } else if relay_fail {
+        "релей :53 не смог занять порт — вероятно, остался старый движок".to_string()
     } else {
         "в логе нет подтверждения запуска DNS-релея".to_string()
     });
+    if let Some(s) = sniffer {
+        parts.push(s);
+    }
     if fake_sent > 0 {
         parts.push(format!("fake-сегменты отправляются ({})", fake_sent));
-    } else if fake_skip {
-        parts.push("probe не проходит — fake пропускается".to_string());
+    } else if no_seq {
+        parts.push("нет seq/ack — fake пропущен (см. строку sniffer)".to_string());
     } else if raw_fail {
         parts.push("raw-отправка не удалась (нужен root)".to_string());
     } else {

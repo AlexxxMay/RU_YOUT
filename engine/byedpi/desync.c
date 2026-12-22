@@ -245,7 +245,19 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
 #if defined(__APPLE__) && defined(FAKE_SUPPORT)
 
 #include <netinet/ip.h>
-#include <poll.h>
+#include <sys/ioctl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/bpf.h>
+#ifndef DLT_NULL
+#define DLT_NULL 0
+#endif
+#ifndef DLT_EN10MB
+#define DLT_EN10MB 1
+#endif
+#ifndef DLT_RAW
+#define DLT_RAW 12
+#endif
 
 // Fake-пакеты для macOS.
 // Linux-версия использует vmsplice/splice (страницы перезаписываются, и
@@ -253,12 +265,12 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
 // нет ни того, ни другого, поэтому fake подделывается через raw-сокет:
 // сегмент с тем же seq и ЗАВЕДОМО НЕВЕРНОЙ контрольной суммой TCP — сервер
 // его тихо отбрасывает, а DPI читает SNI из fake. Настоящие байты уходят
-// обычным send(). Номера последовательностей (0.1.1): raw-сокет
-// открывается ДО connect (desync_raw_init) — SYN-ACK и любые пакеты
-// сервера копируются в нашу очередь и из них берутся seq/ack fake.
-// Если пакетов не было — probe-запрос (out-of-window сегмент провоцирует
-// challenge-ACK: ack = наша snd_nxt, seq = наша rcv_nxt).
-// Fake работает только при запуске движка от root (raw-сокет).
+// обычным send(). Номера последовательностей (0.1.2): на macOS входящие
+// TCP-пакеты НЕ доставляются raw-сокетам (tcp_input в XNU их не кормит) —
+// поэтому приём идёт через BPF-снiffer (как tcpdump), а raw-сокет остаётся
+// только для отправки fake. Снiffer открывается ДО connect
+// (desync_raw_init): SYN-ACK и пакеты сервера кэшируются по соединениям
+// и дают seq/ack fake. Fake работает только при запуске движка от root.
 
 static int raw_fd = -1;
 
@@ -294,13 +306,109 @@ static int raw_socket(void)
     return fd;
 }
 
-// Открывает raw-сокет заранее (до connect): SYN-ACK сервера должен
-// попасть в нашу очередь. Вызывается из proxy.c на каждой новой
-// исходящей связи; без root — тихо не делает ничего.
+// --- BPF-снiffer (0.1.2) ---------------------------------------------------
+// На macOS входящий TCP не доходит до raw-сокета — читаем его через BPF
+// на всех не-loopback интерфейсах (по одному /dev/bpfN на интерфейс).
+#define BPF_DEV_MAX 16
+#define BPF_REQ_LEN (256 * 1024)      // запрошенный буфер (≤ BPF_MAXBUFSIZE)
+static int bpf_fds[BPF_DEV_MAX];
+static int bpf_dlts[BPF_DEV_MAX];
+static int bpf_n = 0;
+static int bpf_attempts = 0;
+static char *bpf_rbuf = NULL;
+static size_t bpf_rlen = 0;
+
+static void bpf_open_all(void)
+{
+    if (bpf_n > 0 || bpf_attempts >= 3) return;
+    bpf_attempts++;
+    struct ifaddrs *ifa = 0, *p;
+    if (getifaddrs(&ifa) < 0) return;
+    for (p = ifa; p; p = p->ifa_next) {
+        if (bpf_n >= BPF_DEV_MAX) break;
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (p->ifa_flags & IFF_LOOPBACK) continue;  // трафик прокси — loopback
+        int fd = -1;
+        for (int dev = 0; dev < BPF_DEV_MAX; dev++) {
+            char path[40];
+            snprintf(path, sizeof(path), "/dev/bpf%d", dev);
+            fd = open(path, O_RDONLY | O_NONBLOCK);
+            if (fd >= 0) break;
+        }
+        if (fd < 0) break;
+        unsigned int blen = BPF_REQ_LEN;
+        if (ioctl(fd, BIOCSBLEN, &blen) < 0) blen = BPF_REQ_LEN;
+        struct ifreq ifr;
+        memset(&ifr, 0, sizeof(ifr));
+        strncpy(ifr.ifr_name, p->ifa_name, IFNAMSIZ - 1);
+        if (ioctl(fd, BIOCSETIF, &ifr) < 0) { close(fd); continue; }
+        unsigned int imm = 1;                  // пакеты сразу, не по порогу
+        ioctl(fd, BIOCIMMEDIATE, &imm);
+        unsigned int dlt = 0;
+        if (ioctl(fd, BIOCGDLT, &dlt) < 0) dlt = 0;
+        bpf_fds[bpf_n] = fd;
+        bpf_dlts[bpf_n] = (int)dlt;
+        bpf_n++;
+        if (!bpf_rbuf && blen > 0) {
+            bpf_rlen = blen;
+            bpf_rbuf = malloc(bpf_rlen);
+            if (!bpf_rbuf) bpf_rlen = 0;
+        }
+    }
+    freeifaddrs(ifa);
+}
+
+// Смещение IP внутри кадра по типу ссылки BPF.0 — ок.
+static int bpf_l2_ip_off(int dlt, const char *pkt, unsigned int len,
+        unsigned int *ip_off)
+{
+    switch (dlt) {
+    case DLT_EN10MB: {
+        if (len < 14) return -1;
+        unsigned short etype;
+        memcpy(&etype, pkt + 12, 2);
+        etype = ntohs(etype);
+        unsigned int off = 14;
+        if (etype == 0x8100 || etype == 0x88A8) {   // VLAN
+            if (len < 18) return -1;
+            memcpy(&etype, pkt + 16, 2);
+            etype = ntohs(etype);
+            off = 18;
+        }
+        if (etype != 0x0800) return -1;
+        *ip_off = off;
+        return 0;
+    }
+    case DLT_NULL: {                                // loopback/utun: 4 байта AF
+        if (len < 4) return -1;
+        unsigned int fam;
+        memcpy(&fam, pkt, 4);
+        if (fam != (unsigned int)AF_INET && fam != htonl(AF_INET)) return -1;
+        *ip_off = 4;
+        return 0;
+    }
+    case DLT_RAW:
+        *ip_off = 0;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+// Инициализация снifferа ДО connect (вызывается из proxy.c на каждой
+// новой исходящей связи). Одна строка в лог — для диагностики.
 void desync_raw_init(void)
 {
-    if (raw_fd >= 0 || geteuid() != 0) return;
-    raw_socket();
+    static int logged = 0;
+    if (geteuid() == 0) {
+        if (raw_fd < 0) raw_socket();
+        bpf_open_all();
+    }
+    if (!logged) {
+        logged = 1;
+        LOG(LOG_E, "fake: sniffer: raw_fd=%d bpf=%d euid=%d\n",
+            raw_fd, bpf_n, (int)geteuid());
+    }
 }
 
 struct raw_tuple {
@@ -399,39 +507,6 @@ static int raw_send(const struct raw_tuple *t, uint32_t seq, uint32_t ack,
     return s == (ssize_t)total ? 0 : -1;
 }
 
-// Probe: узнаём наши номера последовательностей у сервера.
-static int seq_probe(const struct raw_tuple *t,
-                     uint32_t *our_seq, uint32_t *our_ack)
-{
-    uint32_t junk_seq = htonl(0xF0000000);
-    uint32_t junk_ack = htonl(1);
-    if (raw_send(t, junk_seq, junk_ack, NULL, 0, 64, 0) < 0) return -1;
-
-    struct pollfd pfd = { raw_fd, POLLIN, 0 };
-    for (int i = 0; i < 20; i++) {
-        if (poll(&pfd, 1, 25) <= 0) continue;
-        char buf[2048];
-        ssize_t n = recv(raw_fd, buf, sizeof(buf), 0);
-        if (n < 40 || (buf[0] >> 4) != 4) continue;
-        int ihl = (buf[0] & 0x0F) * 4;
-        if (ihl < 20 || n < ihl + 20 || buf[9] != 6) continue;
-        const char *rth = buf + ihl;
-        struct in_addr saddr, daddr;
-        memcpy(&saddr, buf + 12, 4);
-        memcpy(&daddr, buf + 16, 4);
-        uint16_t sport, dport;
-        memcpy(&sport, rth + 0, 2);
-        memcpy(&dport, rth + 2, 2);
-        if (saddr.s_addr != t->daddr.s_addr || daddr.s_addr != t->saddr.s_addr
-                || sport != t->dport || dport != t->sport) continue;
-        if (rth[13] & 0x04) continue;      // RST
-        memcpy(our_seq, rth + 8, 4);       // ack сервера = наша snd_nxt
-        memcpy(our_ack, rth + 4, 4);       // seq сервера = наша rcv_nxt
-        return 0;
-    }
-    return -1;
-}
-
 // --- 0.1.1: кэш seq/ack по соединениям -----------------------------------
 // Пока соединение живёт, его seq/ack хранятся в слоте и обновляются по
 // входящим пакетам сервера из очереди raw-сокета (монотонно вперёд).
@@ -480,64 +555,101 @@ static struct seq_entry *seq_slot(const struct raw_tuple *t)
 
 // Читает всю очередь raw-сокета (неблокирующе): пакеты сервера нашего
 // соединения создают/обновляют запись *pe. Чужие потоки отбрасываются.
+// Разбор одного IP-пакета (без L2): обновляет запись соединения или
+// кольцо SYN-ACK. Общий для raw-сокета и BPF.
+static void seq_handle_ip(const char *buf, ssize_t n,
+        const struct raw_tuple *t, struct seq_entry **pe)
+{
+    if (n < 40) return;
+    if ((buf[0] >> 4) != 4) return;              // не IPv4
+    int ihl = (buf[0] & 0x0F) * 4;
+    if (ihl < 20 || n < ihl + 20 || buf[9] != 6) return;  // не TCP
+    const char *rth = buf + ihl;
+    uint32_t saddr, daddr;
+    uint16_t sport, dport;
+    memcpy(&saddr, buf + 12, 4);
+    memcpy(&daddr, buf + 16, 4);
+    memcpy(&sport, rth + 0, 2);
+    memcpy(&dport, rth + 2, 2);
+    uint8_t flags = (uint8_t)rth[13];
+    if (flags & 0x04) return;                    // RST
+    int doff = ((rth[12] >> 4) & 0x0F) * 4;
+    if (doff < 20 || n < ihl + doff) return;
+    uint32_t seq, ack;
+    memcpy(&seq, rth + 4, 4);
+    memcpy(&ack, rth + 8, 4);
+    uint32_t payload = (uint32_t)(n - ihl - doff);
+    // Наша rcv_nxt: seq пакета (+1 за SYN/FIN) + данные.
+    uint32_t rcv = seq;
+    if (flags & 0x02) rcv++;
+    if (flags & 0x01) rcv++;
+    rcv += payload;
+
+    int mine = (saddr == t->daddr.s_addr && daddr == t->saddr.s_addr
+            && sport == t->dport && dport == t->sport);
+    if (!mine) {
+        // Чужой SYN-ACK — в кольцо (его fake ещё не дренировался).
+        if ((flags & 0x12) == 0x12) {
+            struct seq_entry *r = &syn_ring[syn_ring_rr++ % SYN_RING_N];
+            memset(r, 0, sizeof(*r));
+            r->saddr = daddr; r->daddr = saddr;
+            r->sport = dport; r->dport = sport;
+            r->our_seq = ack;
+            r->our_ack = rcv;
+            r->valid = 1;
+        }
+        return;
+    }
+
+    if (!*pe) *pe = seq_slot(t);
+    struct seq_entry *e = *pe;
+    if (!e->valid) {
+        // Первый увиденный пакет — инициализация (SYN-ACK или данные).
+        e->our_seq = ack;
+        e->our_ack = rcv;
+        e->valid = 1;
+    } else {
+        // Монотонно вперёд: повторы/переупорядоченные не откатывают.
+        if ((int32_t)(ack - e->our_seq) > 0) e->our_seq = ack;
+        if ((int32_t)(rcv - e->our_ack) > 0) e->our_ack = rcv;
+    }
+}
+
+// Дренаж всех источников: raw-сокет (на macOS входящий TCP туда не идёт,
+// оставлен на случай изменений ОС) + BPF-снiffer всех интерфейсов.
 static void seq_drain(const struct raw_tuple *t, struct seq_entry **pe)
 {
-    if (raw_fd < 0) return;
-    char buf[2048];
-    for (;;) {
-        ssize_t n = recv(raw_fd, buf, sizeof(buf), 0);
-        if (n < 40) break;                       // EAGAIN / короткий
-        if ((buf[0] >> 4) != 4) continue;        // не IPv4
-        int ihl = (buf[0] & 0x0F) * 4;
-        if (ihl < 20 || n < ihl + 20 || buf[9] != 6) continue;  // не TCP
-        const char *rth = buf + ihl;
-        uint32_t saddr, daddr;
-        uint16_t sport, dport;
-        memcpy(&saddr, buf + 12, 4);
-        memcpy(&daddr, buf + 16, 4);
-        memcpy(&sport, rth + 0, 2);
-        memcpy(&dport, rth + 2, 2);
-        uint8_t flags = (uint8_t)rth[13];
-        if (flags & 0x04) continue;              // RST
-        int doff = ((rth[12] >> 4) & 0x0F) * 4;
-        if (doff < 20 || n < ihl + doff) continue;
-        uint32_t seq, ack;
-        memcpy(&seq, rth + 4, 4);
-        memcpy(&ack, rth + 8, 4);
-        uint32_t payload = (uint32_t)(n - ihl - doff);
-        // Наша rcv_nxt: seq пакета (+1 за SYN/FIN) + данные.
-        uint32_t rcv = seq;
-        if (flags & 0x02) rcv++;
-        if (flags & 0x01) rcv++;
-        rcv += payload;
-
-        int mine = (saddr == t->daddr.s_addr && daddr == t->saddr.s_addr
-                && sport == t->dport && dport == t->sport);
-        if (!mine) {
-            // Чужой SYN-ACK — в кольцо (его fake ещё не был/будет дренирован).
-            if ((flags & 0x12) == 0x12) {
-                struct seq_entry *r = &syn_ring[syn_ring_rr++ % SYN_RING_N];
-                memset(r, 0, sizeof(*r));
-                r->saddr = daddr; r->daddr = saddr;
-                r->sport = dport; r->dport = sport;
-                r->our_seq = ack;
-                r->our_ack = rcv;
-                r->valid = 1;
-            }
-            continue;
+    if (raw_fd >= 0) {
+        char buf[2048];
+        for (;;) {
+            ssize_t n = recv(raw_fd, buf, sizeof(buf), 0);
+            if (n < 40) break;                   // EAGAIN / короткий
+            seq_handle_ip(buf, n, t, pe);
         }
-
-        if (!*pe) *pe = seq_slot(t);
-        struct seq_entry *e = *pe;
-        if (!e->valid) {
-            // Первый увиденный пакет — инициализация (SYN-ACK или данные).
-            e->our_seq = ack;
-            e->our_ack = rcv;
-            e->valid = 1;
-        } else {
-            // Монотонно вперёд: повторы/переупорядоченные не откатывают.
-            if ((int32_t)(ack - e->our_seq) > 0) e->our_seq = ack;
-            if ((int32_t)(rcv - e->our_ack) > 0) e->our_ack = rcv;
+    }
+    if (bpf_n == 0) bpf_open_all();
+    if (!bpf_rbuf) return;
+    for (int i = 0; i < bpf_n; i++) {
+        for (;;) {
+            ssize_t n = read(bpf_fds[i], bpf_rbuf, bpf_rlen);
+            if (n <= 0) break;
+            ssize_t off = 0;
+            while (off + (ssize_t)sizeof(struct bpf_hdr) <= n) {
+                struct bpf_hdr h;
+                memcpy(&h, bpf_rbuf + off, sizeof(h));
+                if (h.bh_hdrlen < sizeof(struct bpf_hdr)
+                        || off + (ssize_t)h.bh_hdrlen > n)
+                    break;
+                const char *pkt = bpf_rbuf + off + h.bh_hdrlen;
+                if (off + (ssize_t)h.bh_hdrlen + (ssize_t)h.bh_caplen > n)
+                    break;
+                unsigned int ip_off = 0;
+                if (bpf_l2_ip_off(bpf_dlts[i], pkt, h.bh_caplen, &ip_off) == 0
+                        && h.bh_caplen > ip_off)
+                    seq_handle_ip(pkt + ip_off, (ssize_t)h.bh_caplen - ip_off,
+                        t, pe);
+                off += (ssize_t)BPF_WORDALIGN(h.bh_hdrlen + h.bh_caplen);
+            }
         }
     }
 }
@@ -569,16 +681,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
             }
         }
         if (!e || !e->valid) {
-            // Пакетов не было (очередь переполнена/первый запуск) — probe.
-            if (seq_probe(&t, &our_seq, &our_ack) == 0) {
-                e = seq_slot(&t);
-                e->our_seq = our_seq;
-                e->our_ack = our_ack;
-                e->valid = 1;
-            }
-        }
-        if (!e || !e->valid) {
-            LOG(LOG_E, "fake: нет seq/ack (probe не ответил), fake пропущен\n");
+            LOG(LOG_E, "fake: нет seq/ack (sniffer пуст), fake пропущен\n");
         } else {
         our_seq = e->our_seq;
         our_ack = e->our_ack;
