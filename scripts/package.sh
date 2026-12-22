@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${RU_YOUT_VERSION:-0.1.1}"
+VERSION="${RU_YOUT_VERSION:-0.1.2}"
 APP="build/RU_YOUT.app"
 
 if [ ! -d "$APP" ]; then

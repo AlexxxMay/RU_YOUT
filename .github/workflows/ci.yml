@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: 30
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
-      RU_YOUT_VERSION: "0.1.1"
+      RU_YOUT_VERSION: "0.1.2"
     steps:
       - uses: actions/checkout@v4
 
