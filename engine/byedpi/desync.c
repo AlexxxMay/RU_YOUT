@@ -389,12 +389,14 @@ static int raw_send(const struct raw_tuple *t, uint32_t seq, uint32_t ack,
 }
 
 // Probe: узнаём наши номера последовательностей у сервера.
-static int seq_probe(const struct raw_tuple *t,
+// hint_seq (network order, 0 = нет): валидный seq помогает probe пройти
+// через middlebox (ТСПУ), который может глотать пакеты с мусоровым seq.
+static int seq_probe(const struct raw_tuple *t, uint32_t hint_seq,
                      uint32_t *our_seq, uint32_t *our_ack)
 {
-    uint32_t junk_seq = htonl(0xF0000000);
+    uint32_t probe_seq = hint_seq ? hint_seq : htonl(0xF0000000);
     uint32_t junk_ack = htonl(1);
-    if (raw_send(t, junk_seq, junk_ack, NULL, 0, 64, 0) < 0) return -1;
+    if (raw_send(t, probe_seq, junk_ack, NULL, 0, 64, 0) < 0) return -1;
 
     struct pollfd pfd = { raw_fd, POLLIN, 0 };
     for (int i = 0; i < 20; i++) {
@@ -421,29 +423,37 @@ static int seq_probe(const struct raw_tuple *t,
     return -1;
 }
 
-//0.1.1: probe отдаёт challenge-ACK не всегда (ТСПУ может его гасить).
-// Тогда номера сегментов берём из TCP_CONNECTION_INFO (macOS), и fake
-// не пропускается — иначе стратегии с fake деградируют до tspu-only.
+// 0.1.1: ТСПУ может глотать probe (мусоровый seq) и его challenge-ACK,
+// из-за чего fake пропускался и стратегии с fake деградировали до
+// tspu-only (МТС). Теперь: (1) probe шлётся с валидным seq из
+// TCP_CONNECTION_INFO, (2) если probe всё же не ответил — fake
+// отправляется с seq из tcp info (ack мусорный, сервер fake всё равно
+// не увидит: TTL ограничен).
 static int resolve_fake_seq(const struct raw_tuple *t, int fd,
         uint32_t *our_seq, uint32_t *our_ack)
 {
-    if (seq_probe(t, our_seq, our_ack) == 0)
-        return 0;
+    uint32_t hint = 0;
 #if defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
+    uint32_t snd_nxt = 0;
     {
         struct tcp_connection_info ti;
         socklen_t til = sizeof(ti);
         memset(&ti, 0, sizeof(ti));
         if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &til) == 0
                 && ti.tcpi_snd_nxt != 0) {
-            // Значения в host byte order; в пакет идут network order.
-            *our_seq = htonl(ti.tcpi_snd_nxt);
-            *our_ack = htonl(ti.tcpi_rcv_nxt);
-            LOG(LOG_E, "fake: probe не ответил, номера взяты из TCP_CONNECTION_INFO\n");
-            return 0;
+            snd_nxt = htonl(ti.tcpi_snd_nxt);   // host → network order
+            hint = snd_nxt;
         }
     }
 #endif
+    if (seq_probe(t, hint, our_seq, our_ack) == 0)
+        return 0;
+    if (hint) {
+        *our_seq = hint;
+        *our_ack = htonl(1);   // мусорный ack (как в probe)
+        LOG(LOG_E, "fake: probe не ответил, seq взят из TCP_CONNECTION_INFO\n");
+        return 0;
+    }
     return -1;
 }
 
