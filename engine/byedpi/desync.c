@@ -421,6 +421,32 @@ static int seq_probe(const struct raw_tuple *t,
     return -1;
 }
 
+//0.1.1: probe отдаёт challenge-ACK не всегда (ТСПУ может его гасить).
+// Тогда номера сегментов берём из TCP_CONNECTION_INFO (macOS), и fake
+// не пропускается — иначе стратегии с fake деградируют до tspu-only.
+static int resolve_fake_seq(const struct raw_tuple *t, int fd,
+        uint32_t *our_seq, uint32_t *our_ack)
+{
+    if (seq_probe(t, our_seq, our_ack) == 0)
+        return 0;
+#if defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
+    {
+        struct tcp_connection_info ti;
+        socklen_t til = sizeof(ti);
+        memset(&ti, 0, sizeof(ti));
+        if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &til) == 0
+                && ti.tcpi_snd_nxt != 0) {
+            // Значения в host byte order; в пакет идут network order.
+            *our_seq = htonl(ti.tcpi_snd_nxt);
+            *our_ack = htonl(ti.tcpi_rcv_nxt);
+            LOG(LOG_E, "fake: probe не ответил, номера взяты из TCP_CONNECTION_INFO\n");
+            return 0;
+        }
+    }
+#endif
+    return -1;
+}
+
 static ssize_t send_fake(struct eval *val, const char *buffer,
         long pos, const struct desync_params *opt, struct packet pkt)
 {
@@ -428,8 +454,8 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
     uint32_t our_seq, our_ack;
     if (get_raw_tuple(val->fd, &t) < 0) {
         LOG(LOG_E, "fake: нет IPv4-соединения, fake пропущен\n");
-    } else if (seq_probe(&t, &our_seq, &our_ack) < 0) {
-        LOG(LOG_E, "fake: probe не получил challenge-ACK, fake пропущен\n");
+    } else if (resolve_fake_seq(&t, val->fd, &our_seq, &our_ack) < 0) {
+        LOG(LOG_E, "fake: probe не ответил и TCP_CONNECTION_INFO недоступен, fake пропущен\n");
     } else {
         ssize_t flen = pkt.size - pkt.off;
         if (flen > pos) flen = pos;

@@ -157,6 +157,27 @@ unsafe fn create_window() -> Id {
 
 /// Создаёт приложение, окно и интерфейс; запускает run loop.
 /// Возвращает код выхода (0 — штатный выход / smoke OK, 1 — сбой smoke).
+/// Второй запуск: активировать уже открытый экземпляр (окно — на передний
+/// план), если он найден по bundle id.
+pub fn activate_existing() {
+    unsafe {
+        let bundle_id = ns_string("com.github.alexxxmay.ru-yout");
+        let list = send1::<Id>(
+            class("NSRunningApplication"),
+            "runningApplicationsWithBundleIdentifier:",
+            bundle_id,
+        );
+        if list.is_null() {
+            return;
+        }
+        let app = send0::<Id>(list, "firstObject");
+        if !app.is_null() {
+            // activateIgnoringOtherApps: YES
+            send1_i64::<i8>(app, "activateIgnoringOtherApps:", 1);
+        }
+    }
+}
+
 pub fn run(smoke: bool) -> i32 {
     webview::SMOKE.store(smoke, Ordering::SeqCst);
     let pool = autorelease_pool_push();

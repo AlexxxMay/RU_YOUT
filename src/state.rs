@@ -310,12 +310,13 @@ impl App {
             None
         };
 
-        // 3. Порт должен быть свободен (понятная ошибка вместо общей).
+        // 3. Порт должен быть свободен. Если его держит наш движок
+        //    (осиротевший root-движок прошлых сеансов) — останавливаем:
+        //    сначала своим сигналом, при нехватке прав — админ-скриптом.
         if !netutil::port_is_free(settings.proxy_port) {
-            return self.fail_start(format!(
-                "Порт {} уже занят. Закройте другой экземпляр RU_YOUT или укажите свободный порт в настройках.",
-                settings.proxy_port
-            ));
+            if let Err(e) = self.free_engine_port(settings.proxy_port) {
+                return self.fail_start(e);
+            }
         }
 
         // 4. DNS-резолвер ДО запуска движка: движок и релей на 53
@@ -389,9 +390,53 @@ impl App {
             let script = admin::build_enable_script(&opts);
             match admin::run_admin(&script) {
                 Ok(output) => {
-                    if let Err(e) = admin::parse_enable_output(&output) {
-                        self.abort_enable(root_launch);
-                        return self.fail_start(e);
+                    if let Err(failure) = admin::parse_enable_output(&output) {
+                        let port = settings.proxy_port;
+                        match failure {
+                            // Движок пережил остановку: флаги сеанса НЕ
+                            // сбрасываем — иначе следующее включение не
+                            // запустит восстановление и порт будет занят
+                            // вечно (0.1.1).
+                            admin::EnableFailure::StopFailed => {
+                                engine::append_debug(&format!("enable: {}", failure.message(port)));
+                                return self.fail_start(failure.message(port));
+                            }
+                            admin::EnableFailure::PortBusy => {
+                                let owner = netutil::port_owner(port);
+                                let ours = owner
+                                    .as_deref()
+                                    .map(netutil::owner_looks_like_engine)
+                                    .unwrap_or(false);
+                                if ours {
+                                    // Наш осиротевший движок — флаги держим,
+                                    // повторное включение остановит его.
+                                    engine::append_debug(&format!(
+                                        "enable: порт {} занят нашим движком ({})",
+                                        port,
+                                        owner.clone().unwrap_or_default()
+                                    ));
+                                    return self.fail_start(match &owner {
+                                        Some(o) => format!(
+                                            "{} Владелец: {}. Повторите включение — приложение остановит его.",
+                                            failure.message(port),
+                                            o
+                                        ),
+                                        None => failure.message(port),
+                                    });
+                                }
+                                // Чужой процесс — честный откат флагов.
+                                self.abort_enable(root_launch);
+                                return self.fail_start(match &owner {
+                                    Some(o) => format!("{} Владелец: {}.", failure.message(port), o),
+                                    None => failure.message(port),
+                                });
+                            }
+                            admin::EnableFailure::EngineFailed
+                            | admin::EnableFailure::NoReady => {
+                                self.abort_enable(root_launch);
+                                return self.fail_start(failure.message(port));
+                            }
+                        }
                     }
                 }
                 Err(admin::AdminError::Cancelled) => {
@@ -428,9 +473,14 @@ impl App {
             }
         }
 
-        // 6. Проверка соединения.
+        // 6. Проверка соединения (с повтором: единичный сброс на старте —
+        //    не повод пугать ошибкой, 0.1.1).
         self.set_status("Проверка соединения…");
-        let check = diagnostics::youtube_proxy_check(settings.proxy_port);
+        let mut check = diagnostics::youtube_proxy_check(settings.proxy_port);
+        if !check.0 {
+            std::thread::sleep(Duration::from_millis(1500));
+            check = diagnostics::youtube_proxy_check(settings.proxy_port);
+        }
 
         let generation = {
             let mut inner = self.lock();
@@ -445,7 +495,7 @@ impl App {
             } else {
                 inner.status = "Прокси запущен · доступ к YouTube не подтверждён".to_string();
                 let base = format!(
-                    "Прокси запущен, но проверка YouTube не пройдена: {}. Запустите диагностику в настройках.",
+                    "Прокси запущен, но проверка YouTube не пройдена: {}. Если видео не грузятся — отключите QUIC в браузере (chrome://flags/#enable-quic → Disabled). Запустите диагностику в настройках.",
                     check.1
                 );
                 inner.warning = Some(match startup_warning {
@@ -458,6 +508,66 @@ impl App {
         };
         self.push_state();
         self.spawn_monitor(generation);
+    }
+
+    /// Порт занят: если слушает наш движок — останавливаем (своим сигналом
+    /// либо админ-скриптом) и продолжаем; иначе — ошибка с владельцем.
+    /// Лечит «осиротевший» root-движок, оставшийся при сброшенных флагах.
+    fn free_engine_port(&self, port: u16) -> Result<(), String> {
+        let owner = netutil::port_owner(port);
+        let desc = owner
+            .clone()
+            .unwrap_or_else(|| "владелец неизвестен".to_string());
+        let busy = || port_busy_message(port, &desc);
+
+        let pid = match netutil::port_listener_pid(port) {
+            Some(pid) => pid,
+            None => return Err(busy()),
+        };
+        let comm = engine::process_comm(pid).unwrap_or_default();
+        if !engine::comm_is_engine(&comm) {
+            return Err(busy());
+        }
+        // Свой процесс — без запроса пароля.
+        if engine::stop_engine_pid(pid) {
+            if netutil::port_is_free(port) {
+                engine::append_debug(&format!(
+                    "start: остановлен осиротевший движок pid={}",
+                    pid
+                ));
+                return Ok(());
+            }
+            let desc2 = netutil::port_owner(port).unwrap_or(desc);
+            return Err(port_busy_message(port, &desc2));
+        }
+        // Чужой пользователь (root) — одним запросом администратора.
+        self.set_status("Порт занят движком RU_YOUT — останавливаю…");
+        match admin::run_admin(&admin::build_kill_only_script(port)) {
+            Ok(out) if !out.contains("RU_YOUT_STOP_FAILED") => {
+                if netutil::port_is_free(port) {
+                    engine::append_debug(&format!(
+                        "start: осиротевший движок остановлен админ-скриптом (порт {})",
+                        port
+                    ));
+                    Ok(())
+                } else {
+                    Err(busy())
+                }
+            }
+            Ok(_) => Err(format!(
+                "Порт {} занят движком RU_YOUT, который не завершается. Завершите процесс вручную или перезагрузите Mac.",
+                port
+            )),
+            Err(admin::AdminError::Cancelled) => Err(format!(
+                "Порт {} занят движком RU_YOUT. Остановка не подтверждена (запрос администратора отменён) — повторите включение.",
+                port
+            )),
+            Err(e) => Err(format!(
+                "Не удалось остановить движок на порту {}: {}",
+                port,
+                e.message()
+            )),
+        }
     }
 
     /// Откат незавершённого включения (пользовательский движок и DNS).
@@ -575,7 +685,8 @@ impl App {
     }
 
     fn restore_network_with(&self, restore_dns: bool) -> Result<(), String> {
-        let script = admin::build_disable_script(restore_dns);
+        let port = self.lock().settings.proxy_port;
+        let script = admin::build_disable_script(restore_dns, port);
         match admin::run_admin(&script) {
             Ok(_) => {
                 let mut inner = self.lock();
@@ -748,6 +859,13 @@ impl App {
 }
 
 /// Подсказка по логу: занят ли порт на самом деле (0.0.15).
+fn port_busy_message(port: u16, owner: &str) -> String {
+    format!(
+        "Порт {} уже занят ({}). Закройте этот процесс или укажите свободный порт в настройках.",
+        port, owner
+    )
+}
+
 fn engine_bind_hint() -> String {
     let tail = engine::read_engine_log_tail(16 * 1024);
     if tail.contains("proxy: bind TCP listener: Address already in use") {

@@ -10,6 +10,10 @@ mod dns_server;
 mod doh;
 mod engine;
 mod json;
+// API для второго экземпляра (macOS-ветка main); в Linux-сборке (тесты)
+// используется только в тестах модуля.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod instance_lock;
 // API для фронтенда macOS: в Linux-сборке (тесты/диагностика) не вызывается.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod launch_at_login;
@@ -54,7 +58,17 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         let smoke = args.iter().any(|a| a == "--smoke-test");
+        // Единственный экземпляр: второй запуск будит уже открытое окно.
+        let lock = match instance_lock::InstanceLock::acquire() {
+            Ok(l) => l,
+            Err(msg) => {
+                macos::app::activate_existing();
+                eprintln!("{}", msg);
+                std::process::exit(0);
+            }
+        };
         let code = macos::app::run(smoke);
+        drop(lock);
         std::process::exit(code);
     }
 

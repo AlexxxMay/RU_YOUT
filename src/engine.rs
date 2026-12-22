@@ -201,6 +201,44 @@ fn read_pid_file(path: &str) -> Option<i32> {
 }
 
 /// Имя процесса через `/bin/ps` (без shell — аргументы передаются напрямую).
+/// comm процесса — наш движок?
+pub fn comm_is_engine(comm: &str) -> bool {
+    let base = comm.trim().rsplit('/').next().unwrap_or("").trim();
+    base == "byedpi" || base == "ciadpi"
+}
+
+/// Послать сигнал (false — нет прав (EPERM) или процесс уже мёртв).
+pub fn send_signal(pid: i32, sig: i32) -> bool {
+    unsafe { kill(pid, sig) == 0 }
+}
+
+/// Остановить процесс движка по PID: TERM → 3 с → KILL → 2 с.
+/// false — нет прав (чужой/root-процесс) либо не завершился.
+pub fn stop_engine_pid(pid: i32) -> bool {
+    if process_comm(pid).is_none() {
+        return true;
+    }
+    if !send_signal(pid, SIGTERM) {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if process_comm(pid).is_none() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = send_signal(pid, SIGKILL);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if process_comm(pid).is_none() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    process_comm(pid).is_none()
+}
+
 pub fn process_comm(pid: i32) -> Option<String> {
     let output = Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
