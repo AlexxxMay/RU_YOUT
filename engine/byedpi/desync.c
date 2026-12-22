@@ -253,9 +253,11 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
 // нет ни того, ни другого, поэтому fake подделывается через raw-сокет:
 // сегмент с тем же seq и ЗАВЕДОМО НЕВЕРНОЙ контрольной суммой TCP — сервер
 // его тихо отбрасывает, а DPI читает SNI из fake. Настоящие байты уходят
-// обычным send(). Номера последовательностей узнаются probe-запросом:
-// out-of-window сегмент провоцирует challenge-ACK от сервера, где
-// ack = наша snd_nxt, seq = наша rcv_nxt.
+// обычным send(). Номера последовательностей (0.1.1): raw-сокет
+// открывается ДО connect (desync_raw_init) — SYN-ACK и любые пакеты
+// сервера копируются в нашу очередь и из них берутся seq/ack fake.
+// Если пакетов не было — probe-запрос (out-of-window сегмент провоцирует
+// challenge-ACK: ack = наша snd_nxt, seq = наша rcv_nxt).
 // Fake работает только при запуске движка от root (raw-сокет).
 
 static int raw_fd = -1;
@@ -290,6 +292,15 @@ static int raw_socket(void)
     fcntl(fd, F_SETFL, O_NONBLOCK);
     raw_fd = fd;
     return fd;
+}
+
+// Открывает raw-сокет заранее (до connect): SYN-ACK сервера должен
+// попасть в нашу очередь. Вызывается из proxy.c на каждой новой
+// исходящей связи; без root — тихо не делает ничего.
+void desync_raw_init(void)
+{
+    if (raw_fd >= 0 || geteuid() != 0) return;
+    raw_socket();
 }
 
 struct raw_tuple {
@@ -421,6 +432,116 @@ static int seq_probe(const struct raw_tuple *t,
     return -1;
 }
 
+// --- 0.1.1: кэш seq/ack по соединениям -----------------------------------
+// Пока соединение живёт, его seq/ack хранятся в слоте и обновляются по
+// входящим пакетам сервера из очереди raw-сокета (монотонно вперёд).
+// Так fake не зависит от challenge-ACK (ТСПУ может глотать probe) и не
+// тормозит отправку ожиданием probe (до 500 мс на каждый fake).
+struct seq_entry {
+    uint32_t saddr, daddr;   // network order: локальный / сервер
+    uint16_t sport, dport;
+    uint32_t our_seq;        // network order: seq fake (= серверный ack)
+    uint32_t our_ack;        // network order: ack fake (= наша rcv_nxt)
+    uint8_t valid;
+};
+#define SEQ_CACHE_N 64
+static struct seq_entry seq_cache[SEQ_CACHE_N];
+static unsigned seq_cache_rr = 0;
+// SYN-ACK, снятые из очереди при дренаже чужого для них fake-а:
+// при первом fake соединения значения достаются отсюда, а не probe-ом.
+#define SYN_RING_N 32
+static struct seq_entry syn_ring[SYN_RING_N];
+static unsigned syn_ring_rr = 0;
+
+static struct seq_entry *seq_lookup(const struct raw_tuple *t)
+{
+    for (int i = 0; i < SEQ_CACHE_N; i++) {
+        struct seq_entry *e = &seq_cache[i];
+        if (e->saddr == t->saddr.s_addr && e->daddr == t->daddr.s_addr
+                && e->sport == t->sport && e->dport == t->dport)
+            return e;
+    }
+    return 0;
+}
+
+// Слот под соединение: найденный или новый (вытеснение — круговое).
+static struct seq_entry *seq_slot(const struct raw_tuple *t)
+{
+    struct seq_entry *e = seq_lookup(t);
+    if (e) return e;
+    e = &seq_cache[seq_cache_rr++ % SEQ_CACHE_N];
+    memset(e, 0, sizeof(*e));
+    e->saddr = t->saddr.s_addr;
+    e->daddr = t->daddr.s_addr;
+    e->sport = t->sport;
+    e->dport = t->dport;
+    return e;
+}
+
+// Читает всю очередь raw-сокета (неблокирующе): пакеты сервера нашего
+// соединения создают/обновляют запись *pe. Чужие потоки отбрасываются.
+static void seq_drain(const struct raw_tuple *t, struct seq_entry **pe)
+{
+    if (raw_fd < 0) return;
+    char buf[2048];
+    for (;;) {
+        ssize_t n = recv(raw_fd, buf, sizeof(buf), 0);
+        if (n < 40) break;                       // EAGAIN / короткий
+        if ((buf[0] >> 4) != 4) continue;        // не IPv4
+        int ihl = (buf[0] & 0x0F) * 4;
+        if (ihl < 20 || n < ihl + 20 || buf[9] != 6) continue;  // не TCP
+        const char *rth = buf + ihl;
+        uint32_t saddr, daddr;
+        uint16_t sport, dport;
+        memcpy(&saddr, buf + 12, 4);
+        memcpy(&daddr, buf + 16, 4);
+        memcpy(&sport, rth + 0, 2);
+        memcpy(&dport, rth + 2, 2);
+        uint8_t flags = (uint8_t)rth[13];
+        if (flags & 0x04) continue;              // RST
+        int doff = ((rth[12] >> 4) & 0x0F) * 4;
+        if (doff < 20 || n < ihl + doff) continue;
+        uint32_t seq, ack;
+        memcpy(&seq, rth + 4, 4);
+        memcpy(&ack, rth + 8, 4);
+        uint32_t payload = (uint32_t)(n - ihl - doff);
+        // Наша rcv_nxt: seq пакета (+1 за SYN/FIN) + данные.
+        uint32_t rcv = seq;
+        if (flags & 0x02) rcv++;
+        if (flags & 0x01) rcv++;
+        rcv += payload;
+
+        int mine = (saddr == t->daddr.s_addr && daddr == t->saddr.s_addr
+                && sport == t->dport && dport == t->sport);
+        if (!mine) {
+            // Чужой SYN-ACK — в кольцо (его fake ещё не был/будет дренирован).
+            if ((flags & 0x12) == 0x12) {
+                struct seq_entry *r = &syn_ring[syn_ring_rr++ % SYN_RING_N];
+                memset(r, 0, sizeof(*r));
+                r->saddr = daddr; r->daddr = saddr;
+                r->sport = dport; r->dport = sport;
+                r->our_seq = ack;
+                r->our_ack = rcv;
+                r->valid = 1;
+            }
+            continue;
+        }
+
+        if (!*pe) *pe = seq_slot(t);
+        struct seq_entry *e = *pe;
+        if (!e->valid) {
+            // Первый увиденный пакет — инициализация (SYN-ACK или данные).
+            e->our_seq = ack;
+            e->our_ack = rcv;
+            e->valid = 1;
+        } else {
+            // Монотонно вперёд: повторы/переупорядоченные не откатывают.
+            if ((int32_t)(ack - e->our_seq) > 0) e->our_seq = ack;
+            if ((int32_t)(rcv - e->our_ack) > 0) e->our_ack = rcv;
+        }
+    }
+}
+
 static ssize_t send_fake(struct eval *val, const char *buffer,
         long pos, const struct desync_params *opt, struct packet pkt)
 {
@@ -428,9 +549,39 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
     uint32_t our_seq, our_ack;
     if (get_raw_tuple(val->fd, &t) < 0) {
         LOG(LOG_E, "fake: нет IPv4-соединения, fake пропущен\n");
-    } else if (seq_probe(&t, &our_seq, &our_ack) < 0) {
-        LOG(LOG_E, "fake: probe не получил challenge-ACK, fake пропущен\n");
     } else {
+        struct seq_entry *e = 0;
+        seq_drain(&t, &e);              // seq/ack из пакетов сервера
+        if (!e || !e->valid) {
+            // SYN-ACK, снятый дренажем другого fake-а, — уже в кольце.
+            for (int i = 0; i < SYN_RING_N; i++) {
+                struct seq_entry *r = &syn_ring[i];
+                if (r->valid && r->saddr == t.saddr.s_addr
+                        && r->daddr == t.daddr.s_addr
+                        && r->sport == t.sport && r->dport == t.dport) {
+                    e = seq_slot(&t);
+                    e->our_seq = r->our_seq;
+                    e->our_ack = r->our_ack;
+                    e->valid = 1;
+                    r->valid = 0;
+                    break;
+                }
+            }
+        }
+        if (!e || !e->valid) {
+            // Пакетов не было (очередь переполнена/первый запуск) — probe.
+            if (seq_probe(&t, &our_seq, &our_ack) == 0) {
+                e = seq_slot(&t);
+                e->our_seq = our_seq;
+                e->our_ack = our_ack;
+                e->valid = 1;
+            }
+        }
+        if (!e || !e->valid) {
+            LOG(LOG_E, "fake: нет seq/ack (probe не ответил), fake пропущен\n");
+        } else {
+        our_seq = e->our_seq;
+        our_ack = e->our_ack;
         ssize_t flen = pkt.size - pkt.off;
         if (flen > pos) flen = pos;
         if (flen < 0) flen = 0;
@@ -442,6 +593,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
                 flen, (int)ttl);
         } else {
             LOG(LOG_E, "fake: raw-сегмент не отправлен (нужен root?)\n");
+        }
         }
     }
     // Настоящие байты — всегда обычным способом (fake им не мешает:

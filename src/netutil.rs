@@ -13,6 +13,44 @@ pub fn port_listening_timeout(port: u16, timeout: Duration) -> bool {
     matches!(TcpStream::connect_timeout(&addr, timeout), Ok(_))
 }
 
+/// Первая строка lsof для слушающего процесса порта (comm + pid + user).
+/// None — lsof недоступен или данных нет.
+pub fn port_owner(port: u16) -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", &format!("-iTCP:{}", port), "-sTCP:LISTEN"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(line.to_string())
+}
+
+/// PID слушателя порта (lsof -t).
+pub fn port_listener_pid(port: u16) -> Option<i32> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", &format!("-iTCP:{}", port), "-sTCP:LISTEN", "-t"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .and_then(|l| l.parse::<i32>().ok())
+}
+
+/// Строка lsof (comm + pid + user) похожа на наш движок.
+pub fn owner_looks_like_engine(owner: &str) -> bool {
+    let name = owner.split_whitespace().next().unwrap_or("");
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base == "byedpi" || base == "ciadpi"
+}
+
 /// Порт свободен для занятия локальным слушателем.
 pub fn port_is_free(port: u16) -> bool {
     match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
@@ -262,6 +300,22 @@ mod tests {
             i += 1 + len;
         }
         assert_eq!(out.len(), expect_len);
+    }
+
+    #[test]
+    fn engine_owner_detection() {
+        assert!(owner_looks_like_engine("byedpi"));
+        assert!(owner_looks_like_engine("ciadpi"));
+        assert!(owner_looks_like_engine(
+            "/Applications/RU_YOUT.app/Contents/Resources/bin/byedpi  12345 user  txt"
+        ));
+        assert!(owner_looks_like_engine("byedpi\t678  root"));
+        assert!(!owner_looks_like_engine("python3  999  user"));
+        assert!(!owner_looks_like_engine("notbyedpi  1  user"));
+        assert!(!owner_looks_like_engine(""));
+        // lsof в тестовом окружении может отсутствовать — не паникуем.
+        let _ = port_owner(1);
+        let _ = port_listener_pid(1);
     }
 
     #[test]

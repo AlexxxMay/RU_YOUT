@@ -143,7 +143,9 @@ pub struct PathBufArgs {
 }
 
 /// Блок остановки старого движка от root (идентичность через ps).
-fn engine_kill_block() -> String {
+/// Порт передаётся:0.1.1 добавляет остановку владельца порта, когда
+/// pidfile отсутствует или устарел («осиротевший» root-движок).
+fn engine_kill_block(port: u16) -> String {
     format!(
         r#"keep_pid=0
 if [ -f {pid} ]; then
@@ -151,7 +153,7 @@ if [ -f {pid} ]; then
     case "$old_pid" in
         ''|*[!0-9]*|0|1) ;;
         *)
-            old_command=$(/bin/ps -p "$old_pid" -o comm= 2>/dev/null)
+            old_command=$(/bin/ps -p "$old_pid" -o comm= 2>/dev/null | /usr/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
             case "$old_command" in
                 byedpi|*/byedpi|ciadpi|*/ciadpi)
                     identity=$(/bin/ps -p "$old_pid" -o lstart= -o comm= 2>/dev/null)
@@ -179,9 +181,49 @@ if [ -f {pid} ]; then
     if [ "$keep_pid" -eq 0 ]; then
         rm -f {pid}
     fi
+fi
+# 0.1.1: pidfile потерян/устарел, но порт держит наш движок — останавливаем
+# владельца порта напрямую (лечит осиротевший root-движок прошлых сеансов).
+if [ "$keep_pid" -eq 0 ]; then
+    holder_pid=$(/usr/sbin/lsof -nP -iTCP:{port} -sTCP:LISTEN -t 2>/dev/null | /usr/bin/head -1)
+    if [ -n "$holder_pid" ]; then
+        holder_cmd=$(/bin/ps -p "$holder_pid" -o comm= 2>/dev/null | /usr/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        case "$holder_cmd" in
+            byedpi|*/byedpi|ciadpi|*/ciadpi)
+                identity=$(/bin/ps -p "$holder_pid" -o lstart= -o comm= 2>/dev/null)
+                kill "$holder_pid" 2>/dev/null || true
+                attempts=0
+                while kill -0 "$holder_pid" 2>/dev/null && [ "$attempts" -lt 30 ]; do
+                    attempts=$((attempts + 1))
+                    sleep 0.1
+                done
+                if [ -n "$identity" ] && [ "$(/bin/ps -p "$holder_pid" -o lstart= -o comm= 2>/dev/null)" = "$identity" ]; then
+                    kill -KILL "$holder_pid" 2>/dev/null || true
+                    attempts=0
+                    while [ "$attempts" -lt 20 ] && [ "$(/bin/ps -p "$holder_pid" -o lstart= -o comm= 2>/dev/null)" = "$identity" ]; do
+                        attempts=$((attempts + 1))
+                        sleep 0.1
+                    done
+                    if [ "$(/bin/ps -p "$holder_pid" -o lstart= -o comm= 2>/dev/null)" = "$identity" ]; then
+                        keep_pid=1
+                    fi
+                fi
+                ;;
+        esac
+    fi
 fi"#,
-        pid = shell_quote(engine::ROOT_PID)
+        pid = shell_quote(engine::ROOT_PID),
+        port = port,
     )
+}
+
+/// Скрипт остановки одного движка на порту (без изменения прокси/DNS):
+/// используется при старте, когда порт занят нашим осиротевшим движком.
+pub fn build_kill_only_script(port: u16) -> String {
+    let mut script = engine_kill_block(port);
+    script.push('\n');
+    script.push_str("if [ \"$keep_pid\" -ne 0 ]; then echo RU_YOUT_STOP_FAILED; fi\n");
+    script
 }
 
 /// Строка запуска движка от root: игнорирование HUP + pidfile.
@@ -206,7 +248,7 @@ pub fn build_enable_script(opts: &EnableOptions) -> String {
     // Убираем возможный фазовый маркер прошлого сбоя — дальше по скрипту
     // он создаётся заново непосредственно перед сменой DNS.
     script.push_str(&format!("rm -f {}\n", shell_quote(DNS_PHASE_FILE)));
-    script.push_str(&engine_kill_block());
+    script.push_str(&engine_kill_block(opts.port));
     script.push('\n');
     script.push_str("if [ \"$keep_pid\" -ne 0 ]; then echo RU_YOUT_STOP_FAILED; exit 0; fi\n");
     if opts.check_port_free {
@@ -316,12 +358,12 @@ done
 
 /// Скрипт выключения: восстановление прокси/DNS, удаление наших
 /// /etc/resolver-файлов, остановка движка от root.
-pub fn build_disable_script(restore_dns: bool) -> String {
-    build_disable_script_with_services(restore_dns, &list_network_services())
+pub fn build_disable_script(restore_dns: bool, port: u16) -> String {
+    build_disable_script_with_services(restore_dns, &list_network_services(), port)
 }
 
 /// Вариант с явным списком служб (используется в тестах и в restore_network_with).
-pub fn build_disable_script_with_services(restore_dns: bool, services: &[String]) -> String {
+pub fn build_disable_script_with_services(restore_dns: bool, services: &[String], port: u16) -> String {
     let mut script = String::new();
     script.push_str("set -e\n");
     for svc in services {
@@ -363,7 +405,7 @@ pub fn build_disable_script_with_services(restore_dns: bool, services: &[String]
     }
     // Останавливаем движок (в т.ч. запущенный от root); отказ остановки —
     // ненулевой код скрипта, приложение не сбрасывает флаги сеанса.
-    script.push_str(&engine_kill_block());
+    script.push_str(&engine_kill_block(port));
     script.push('\n');
     script.push_str(&format!("rm -f {}\n", shell_quote(DNS_PHASE_FILE)));
     script.push_str("test \"$keep_pid\" -eq 0\n");
@@ -409,27 +451,52 @@ pub fn run_admin(script: &str) -> Result<String, AdminError> {
 }
 
 /// Разбирает вывод успешного скрипта включения по маркерам.
-pub fn parse_enable_output(output: &str) -> Result<(), String> {
+/// Маркер сбоя скрипта включения. Тип нужен, чтобы0.1.1 различал:
+/// «наш движок пережил остановку» (флаги сеанса НЕ сбрасываем — иначе
+/// следующее включение не запустит восстановление и порт будет занят
+/// вечно) и «порт занят чужим процессом» (флаги сбрасываем).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnableFailure {
+    StopFailed,
+    PortBusy,
+    EngineFailed,
+    NoReady,
+}
+
+impl EnableFailure {
+    pub fn message(&self, port: u16) -> String {
+        match self {
+            EnableFailure::StopFailed => format!(
+                "Прежний движок RU_YOUT на порту {} не завершился. Повторите включение — приложение попытается остановить его снова.",
+                port
+            ),
+            EnableFailure::PortBusy => format!(
+                "Порт {} уже занят. Закройте другой экземпляр RU_YOUT или укажите свободный порт в настройках.",
+                port
+            ),
+            EnableFailure::EngineFailed => format!(
+                "Новый движок не открыл порт прокси {}. Проверьте хвост лога в диагностике.",
+                port
+            ),
+            EnableFailure::NoReady => "Запуск прокси не подтверждён.".to_string(),
+        }
+    }
+}
+
+pub fn parse_enable_output(output: &str) -> Result<(), EnableFailure> {
     if output.contains("RU_YOUT_STOP_FAILED") {
-        return Err(
-            "Прежний движок RU_YOUT не завершился. Прокси не перенастроен.".to_string(),
-        );
+        return Err(EnableFailure::StopFailed);
     }
     if output.contains("RU_YOUT_PORT_BUSY") {
-        return Err(
-            "Порт уже занят. Закройте другой экземпляр RU_YOUT или укажите свободный порт в настройках."
-                .to_string(),
-        );
+        return Err(EnableFailure::PortBusy);
     }
     if output.contains("RU_YOUT_ENGINE_FAILED") {
-        return Err(
-            "Новый движок не открыл порт прокси. Проверьте хвост лога в диагностике.".to_string(),
-        );
+        return Err(EnableFailure::EngineFailed);
     }
     if output.contains("RU_YOUT_READY") {
         return Ok(());
     }
-    Err("Запуск прокси не подтверждён.".to_string())
+    Err(EnableFailure::NoReady)
 }
 
 /// Готовит аргументы root-запуска: приёмники, порт, IPv4 и стратегия.
@@ -525,29 +592,61 @@ mod tests {
     fn disable_script_restores_and_checks_engine() {
         // Список служб передаём явно: на Linux networksetup отсутствует.
         let services = vec!["Wi-Fi".to_string(), "USB 10/100/1000 LAN".to_string()];
-        let script = build_disable_script_with_services(true, &services);
+        let script = build_disable_script_with_services(true, &services, 2080);
         assert!(script.starts_with("set -e"));
         assert!(script.contains("-setwebproxystate"));
         assert!(script.contains("-setdnsservers") && script.contains("Empty"));
         assert!(script.contains("grep -q 'RU_YOUT-DOH'"));
         assert!(script.contains("test \"$keep_pid\" -eq 0"));
 
-        let no_dns = build_disable_script_with_services(false, &services);
+        let no_dns = build_disable_script_with_services(false, &services, 2080);
         assert!(!no_dns.contains("-setdnsservers"));
         assert!(!no_dns.contains("/etc/resolver"));
 
         // Без служб скрипт восстановления не имеет смысла (см. restore_network_with).
-        let empty = build_disable_script_with_services(true, &[]);
+        let empty = build_disable_script_with_services(true, &[], 2080);
         assert!(!empty.contains("networksetup"));
     }
 
     #[test]
     fn enable_output_parsing() {
         assert!(parse_enable_output("что-то\nRU_YOUT_READY\n").is_ok());
-        assert!(parse_enable_output("RU_YOUT_PORT_BUSY").unwrap_err().contains("Порт"));
-        assert!(parse_enable_output("RU_YOUT_STOP_FAILED").unwrap_err().contains("Прежний"));
-        assert!(parse_enable_output("RU_YOUT_ENGINE_FAILED").unwrap_err().contains("не открыл"));
-        assert!(parse_enable_output("").is_err());
+        assert_eq!(
+            parse_enable_output("RU_YOUT_PORT_BUSY"),
+            Err(EnableFailure::PortBusy)
+        );
+        assert_eq!(
+            parse_enable_output("RU_YOUT_STOP_FAILED"),
+            Err(EnableFailure::StopFailed)
+        );
+        assert_eq!(
+            parse_enable_output("RU_YOUT_ENGINE_FAILED"),
+            Err(EnableFailure::EngineFailed)
+        );
+        assert_eq!(parse_enable_output(""), Err(EnableFailure::NoReady));
+        assert!(EnableFailure::StopFailed.message(2080).contains("2080"));
+        assert!(EnableFailure::PortBusy.message(2083).contains("2083"));
+    }
+
+    #[test]
+    fn kill_block_handles_lost_pidfile_and_owner_port() {
+        let block = engine_kill_block(2083);
+        // comm сравнивается без ведущих/хвостовых пробелов (macOS ps).
+        assert!(block.contains("/usr/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//'"));
+        // Стадия остановки владельца порта, когда pidfile потерян (0.1.1).
+        assert!(block.contains("lsof -nP -iTCP:2083 -sTCP:LISTEN -t"));
+        assert!(block.contains("holder_pid"));
+        assert!(block.contains("byedpi|*/byedpi|ciadpi|*/ciadpi"));
+        // Идентичность перед повторной остановкой сохраняется.
+        assert!(block.contains("lstart="));
+        // Скрипт остановки одного движка — маркер для приложения.
+        let kill_only = build_kill_only_script(2083);
+        assert!(kill_only.contains("RU_YOUT_STOP_FAILED"));
+        assert!(kill_only.contains("lsof -nP -iTCP:2083"));
+        // В выключении скрипт по-прежнему завершается проверкой keep_pid.
+        let disable = build_disable_script_with_services(true, &["Wi-Fi".into()], 2080);
+        assert!(disable.contains("test \"$keep_pid\" -eq 0"));
+        assert!(disable.contains("lsof -nP -iTCP:2080"));
     }
 
     #[test]
