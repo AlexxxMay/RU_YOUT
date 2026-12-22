@@ -762,6 +762,11 @@ int create_conn(struct poolhd *pool,
     LOG(LOG_S, "new conn: fd=%d, pair=%d, addr=%s:%d\n", 
         sfd, val->fd, straddr(*dst).s, ntohs(dst->in.sin_port));
     
+#if defined(__APPLE__) && defined(FAKE_SUPPORT)
+    // Raw-сокет ДО connect: SYN-ACK сервера попадёт в кэш seq fake (0.1.1).
+    void desync_raw_init(void);
+    desync_raw_init();
+#endif
     int status = connect(sfd, &addr.sa, SA_SIZE(&addr));
     if (status == 0 && params.tfo) {
         LOG(LOG_S, "TFO supported!\n");
