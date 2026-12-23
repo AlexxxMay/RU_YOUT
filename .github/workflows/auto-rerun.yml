@@ -44,7 +44,19 @@ jobs:
           echo "упавших джоб: $failed, из них без единого шага: $never"
           if [ "$failed" -gt 0 ] && [ "$failed" -eq "$never" ]; then
             echo "Все падения — джобы без раннера (емкость macOS). Перезапуск..."
-            gh run rerun "$RUN_ID" --failed
+            # Гонка с только что завершившимся раном даёт409/502 — ретраим.
+            ok=0
+            for a in 1 2 3; do
+              if gh run rerun "$RUN_ID" --failed 2>/tmp/rerun_err; then
+                ok=1; break
+              fi
+              echo "попытка $a не удалась: $(cat /tmp/rerun_err)"
+              sleep 10
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "Перезапуск не удался — пробуем полный рерун."
+              gh run rerun "$RUN_ID"
+            fi
           else
             echo "Есть реально выполнявшиеся падения — перезапуск не делаем."
           fi

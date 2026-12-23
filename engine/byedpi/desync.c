@@ -313,21 +313,31 @@ static int raw_socket(void)
 #define BPF_REQ_LEN (256 * 1024)      // запрошенный буфер (≤ BPF_MAXBUFSIZE)
 static int bpf_fds[BPF_DEV_MAX];
 static int bpf_dlts[BPF_DEV_MAX];
+static char bpf_ifn[BPF_DEV_MAX][IFNAMSIZ];
 static int bpf_n = 0;
-static int bpf_attempts = 0;
 static char *bpf_rbuf = NULL;
 static size_t bpf_rlen = 0;
+static time_t bpf_next_scan = 0;
+// Счётчики для «снифер пуст» (0.1.3): пакеты вообще / ошибки L2 / IPv4 /
+// TCP / совпадения с нашим соединением. Копятся с старта движка.
+static unsigned sq_pkts, sq_rderr, sq_l2err, sq_ip4, sq_tcp, sq_mine;
 
-static void bpf_open_all(void)
+// Разведка интерфейсов: вешаем BPF на ВСЕ не-loopback IPv4-интерфейсы
+// (дедуп по имени). Повтор каждые 5 с — поймать интерфейс, поднявшийся
+// позже старта (раньше хватало первого и одного-единственного).
+static void bpf_scan(void)
 {
-    if (bpf_n > 0 || bpf_attempts >= 3) return;
-    bpf_attempts++;
+    bpf_next_scan = time(NULL) + 5;
     struct ifaddrs *ifa = 0, *p;
     if (getifaddrs(&ifa) < 0) return;
     for (p = ifa; p; p = p->ifa_next) {
         if (bpf_n >= BPF_DEV_MAX) break;
         if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
-        if (p->ifa_flags & IFF_LOOPBACK) continue;  // трафик прокси — loopback
+        if (p->ifa_flags & IFF_LOOPBACK) continue;
+        int dup = 0;
+        for (int i = 0; i < bpf_n; i++)
+            if (strncmp(bpf_ifn[i], p->ifa_name, IFNAMSIZ) == 0) { dup = 1; break; }
+        if (dup) continue;
         int fd = -1;
         for (int dev = 0; dev < BPF_DEV_MAX; dev++) {
             char path[40];
@@ -348,7 +358,11 @@ static void bpf_open_all(void)
         if (ioctl(fd, BIOCGDLT, &dlt) < 0) dlt = 0;
         bpf_fds[bpf_n] = fd;
         bpf_dlts[bpf_n] = (int)dlt;
+        strncpy(bpf_ifn[bpf_n], p->ifa_name, IFNAMSIZ - 1);
+        bpf_ifn[bpf_n][IFNAMSIZ - 1] = '\0';
         bpf_n++;
+        LOG(LOG_E, "fake: sniffer: ifc=%s dlt=%u fd=%d\n",
+            bpf_ifn[bpf_n - 1], dlt, fd);
         if (!bpf_rbuf && blen > 0) {
             bpf_rlen = blen;
             bpf_rbuf = malloc(bpf_rlen);
@@ -356,6 +370,22 @@ static void bpf_open_all(void)
         }
     }
     freeifaddrs(ifa);
+    if (bpf_n == 0)
+        LOG(LOG_E, "fake: sniffer: нет IPv4-интерфейсов для захвата\n");
+}
+
+static void bpf_scan_due(void)
+{
+    if (time(NULL) >= bpf_next_scan) bpf_scan();
+}
+
+// Отброс накопленного ДО connect: свежий SYN-ACK не должен утонуть
+// в мусоре чужого трафика, если буфер успел заполниться (0.1.3).
+static void bpf_flush(void)
+{
+    if (!bpf_rbuf) return;
+    for (int i = 0; i < bpf_n; i++)
+        while (read(bpf_fds[i], bpf_rbuf, bpf_rlen) > 0) {}
 }
 
 // Смещение IP внутри кадра по типу ссылки BPF.0 — ок.
@@ -402,12 +432,13 @@ void desync_raw_init(void)
     static int logged = 0;
     if (geteuid() == 0) {
         if (raw_fd < 0) raw_socket();
-        bpf_open_all();
+        bpf_scan_due();
+        bpf_flush();            // чистая буферная полоса под SYN-ACK
     }
     if (!logged) {
         logged = 1;
-        LOG(LOG_E, "fake: sniffer: raw_fd=%d bpf=%d euid=%d\n",
-            raw_fd, bpf_n, (int)geteuid());
+        LOG(LOG_E, "fake: sniffer: raw_fd=%d bpf=%d euid=%d buf=%zu\n",
+            raw_fd, bpf_n, (int)geteuid(), bpf_rlen);
     }
 }
 
@@ -562,8 +593,10 @@ static void seq_handle_ip(const char *buf, ssize_t n,
 {
     if (n < 40) return;
     if ((buf[0] >> 4) != 4) return;              // не IPv4
+    sq_ip4++;
     int ihl = (buf[0] & 0x0F) * 4;
     if (ihl < 20 || n < ihl + 20 || buf[9] != 6) return;  // не TCP
+    sq_tcp++;
     const char *rth = buf + ihl;
     uint32_t saddr, daddr;
     uint16_t sport, dport;
@@ -587,6 +620,7 @@ static void seq_handle_ip(const char *buf, ssize_t n,
 
     int mine = (saddr == t->daddr.s_addr && daddr == t->saddr.s_addr
             && sport == t->dport && dport == t->sport);
+    if (mine) sq_mine++;
     if (!mine) {
         // Чужой SYN-ACK — в кольцо (его fake ещё не дренировался).
         if ((flags & 0x12) == 0x12) {
@@ -627,12 +661,16 @@ static void seq_drain(const struct raw_tuple *t, struct seq_entry **pe)
             seq_handle_ip(buf, n, t, pe);
         }
     }
-    if (bpf_n == 0) bpf_open_all();
+    bpf_scan_due();
     if (!bpf_rbuf) return;
     for (int i = 0; i < bpf_n; i++) {
         for (;;) {
             ssize_t n = read(bpf_fds[i], bpf_rbuf, bpf_rlen);
-            if (n <= 0) break;
+            if (n < 0) {                         // EAGAIN — конец очереди
+                if (errno != EAGAIN && errno != EWOULDBLOCK) sq_rderr++;
+                break;
+            }
+            if (n == 0) break;
             ssize_t off = 0;
             while (off + (ssize_t)sizeof(struct bpf_hdr) <= n) {
                 struct bpf_hdr h;
@@ -643,11 +681,14 @@ static void seq_drain(const struct raw_tuple *t, struct seq_entry **pe)
                 const char *pkt = bpf_rbuf + off + h.bh_hdrlen;
                 if (off + (ssize_t)h.bh_hdrlen + (ssize_t)h.bh_caplen > n)
                     break;
+                sq_pkts++;
                 unsigned int ip_off = 0;
                 if (bpf_l2_ip_off(bpf_dlts[i], pkt, h.bh_caplen, &ip_off) == 0
                         && h.bh_caplen > ip_off)
                     seq_handle_ip(pkt + ip_off, (ssize_t)h.bh_caplen - ip_off,
                         t, pe);
+                else
+                    sq_l2err++;
                 off += (ssize_t)BPF_WORDALIGN(h.bh_hdrlen + h.bh_caplen);
             }
         }
@@ -681,7 +722,9 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
             }
         }
         if (!e || !e->valid) {
-            LOG(LOG_E, "fake: нет seq/ack (sniffer пуст), fake пропущен\n");
+            LOG(LOG_E, "fake: нет seq/ack (снифер: пакеты=%u rderr=%u "
+                "l2err=%u ip4=%u tcp=%u свои=%u), fake пропущен\n",
+                sq_pkts, sq_rderr, sq_l2err, sq_ip4, sq_tcp, sq_mine);
         } else {
         our_seq = e->our_seq;
         our_ack = e->our_ack;

@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${RU_YOUT_VERSION:-0.1.2}"
+VERSION="${RU_YOUT_VERSION:-0.1.3}"
 APP_NAME="RU_YOUT"
 APP="build/${APP_NAME}.app"
 

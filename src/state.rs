@@ -513,6 +513,11 @@ impl App {
     /// Порт занят: если слушает наш движок — останавливаем (своим сигналом
     /// либо админ-скриптом) и продолжаем; иначе — ошибка с владельцем.
     /// Лечит «осиротевший» root-движок, оставшийся при сброшенных флагах.
+    ///
+    /// 0.1.3: пользовательский lsof НЕ видит сокеты root-процессов macOS —
+    /// раньше при слепом lsof мы падали в ошибку сразу и админ-скрипт
+    /// (где lsof работает от root) никогда не запускался: порт 2093/53
+    /// оставался занят «неизвестным владельцем» навсегда.
     fn free_engine_port(&self, port: u16) -> Result<(), String> {
         let owner = netutil::port_owner(port);
         let desc = owner
@@ -520,28 +525,33 @@ impl App {
             .unwrap_or_else(|| "владелец неизвестен".to_string());
         let busy = || port_busy_message(port, &desc);
 
-        let pid = match netutil::port_listener_pid(port) {
-            Some(pid) => pid,
-            None => return Err(busy()),
-        };
-        let comm = engine::process_comm(pid).unwrap_or_default();
-        if !engine::comm_is_engine(&comm) {
-            return Err(busy());
-        }
-        // Свой процесс — без запроса пароля.
-        if engine::stop_engine_pid(pid) {
-            if netutil::port_is_free(port) {
-                engine::append_debug(&format!(
-                    "start: остановлен осиротевший движок pid={}",
-                    pid
-                ));
-                return Ok(());
+        match netutil::port_listener_pid(port) {
+            Some(pid) => {
+                let comm = engine::process_comm(pid).unwrap_or_default();
+                if engine::comm_is_engine(&comm) {
+                    // Свой процесс — без запроса пароля.
+                    if engine::stop_engine_pid(pid) {
+                        if netutil::port_is_free(port) {
+                            engine::append_debug(&format!(
+                                "start: остановлен осиротевший движок pid={}",
+                                pid
+                            ));
+                            return Ok(());
+                        }
+                        let desc2 = netutil::port_owner(port).unwrap_or(desc);
+                        return Err(port_busy_message(port, &desc2));
+                    }
+                    // Root-движок: сигнал не прошёл — админ-скрипт ниже.
+                } else if !comm.is_empty() {
+                    // Чужой видимый процесс — без запроса пароля.
+                    return Err(busy());
+                }
+                // comm не прочитался (права на чужой процесс) — как при
+                // слепом lsof: уходим в админ-скрипт, там всё видно от root.
             }
-            let desc2 = netutil::port_owner(port).unwrap_or(desc);
-            return Err(port_busy_message(port, &desc2));
+            None => { /* слепой lsof — админ-скрипт ниже */ }
         }
-        // Чужой пользователь (root) — одним запросом администратора.
-        self.set_status("Порт занят движком RU_YOUT — останавливаю…");
+        self.set_status("Порт занят — останавливаю осиротевший движок…");
         match admin::run_admin(&admin::build_kill_only_script(port)) {
             Ok(out) if !out.contains("RU_YOUT_STOP_FAILED") => {
                 if netutil::port_is_free(port) {
