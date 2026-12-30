@@ -367,7 +367,7 @@ fn log_delta(before: &EngineLogSnapshot) -> String {
         ("user", &before.user, &after.user),
     ] {
         let added: String = if old.is_empty() {
-            new.clone()
+            new.to_string()
         } else if let Some(rest) = new.strip_prefix(old.as_str()) {
             rest.to_string()
         } else {
