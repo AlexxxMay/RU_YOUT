@@ -174,23 +174,51 @@ def coalesced_request(scheme, proxy_port, target_port, cert, initial_split=0):
 def auto_reconnect_request(engine, proxy_port, target_port, cert, directory):
     """A reconnect must not inject a second HTTP CONNECT response into TLS."""
     log = directory / "auto-reconnect.log"
-    # Keep a bound, non-listening socket: connections to it are refused, while
-    # no other process can accidentally claim the port during the test.
-    with socket.socket() as closed:
-        closed.bind((LOOPBACK, 0))
-        closed_port = closed.getsockname()[1]
-        args = [
-            "--proto=t,h", "--connect-to", f"tcp://{LOOPBACK}:{closed_port}",
-            "--auto=c", "--auto-mode=o,s", "--split", "1+s", "-x", "1",
-        ]
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((LOOPBACK, 0))
+    listener.listen(1)
+    listener.settimeout(5)
+    gate_port = listener.getsockname()[1]
+    accepted = threading.Event()
+
+    def reject_first_connection():
         try:
-            with engine_process(engine, proxy_port, log, args) as child:
-                wait_until_ready(child, proxy_port)
-                coalesced_request("http", proxy_port, target_port, cert)
-        except Exception:
-            if log.exists():
-                print(log.read_text(errors="replace"), flush=True)
-            raise
+            conn, _ = listener.accept()
+            accepted.set()
+            conn.settimeout(5)
+            try:
+                # Wait for ClientHello, then return a fatal TLS alert.  The
+                # engine must suppress this alert and try the next group.
+                conn.recv(65536)
+                conn.sendall(b"\x15\x03\x03\x00\x02\x02\x46")
+                time.sleep(0.05)
+            finally:
+                conn.close()
+        except OSError:
+            pass
+        finally:
+            listener.close()
+
+    gate = threading.Thread(target=reject_first_connection, daemon=True)
+    gate.start()
+    args = [
+        "--proto=t,h", "--connect-to", f"tcp://{LOOPBACK}:{gate_port}",
+        "--auto=s", "--auto-mode=o,s", "--split", "1+s", "-x", "1",
+    ]
+    try:
+        with engine_process(engine, proxy_port, log, args) as child:
+            wait_until_ready(child, proxy_port)
+            coalesced_request("http", proxy_port, target_port, cert)
+    except Exception:
+        if log.exists():
+            print(log.read_text(errors="replace"), flush=True)
+        raise
+    finally:
+        listener.close()
+        gate.join(timeout=6)
+    if not accepted.is_set():
+        raise RuntimeError("auto-reconnect gate did not receive the first connection")
     report = log.read_text(errors="replace")
     if "save: ip=" not in report or "desync TCP: group=1" not in report:
         raise RuntimeError(f"auto-reconnect did not select the second group:\n{report}")
