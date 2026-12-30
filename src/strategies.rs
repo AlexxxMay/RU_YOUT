@@ -240,6 +240,11 @@ pub fn engine_args(proxy_port: u16, ipv4_only: bool, strategy_id: &str, custom: 
         args.push("-X".to_string());
     }
     args.extend(split_args(line));
+    // Диагностика должна видеть не только ошибки, но и resolve/connect/
+    // desync/события TLS. Последний аргумент гарантирует, что пользовательский
+    // пресет не может случайно отключить наблюдаемость (`-x 0`).
+    args.push("-x".to_string());
+    args.push("1".to_string());
     args
 }
 
@@ -299,6 +304,7 @@ mod tests {
         assert_eq!(&args[0..6], &["-i", "socks://127.0.0.1", "-i", "http://127.0.0.1", "-p", "2080"]);
         assert_eq!(args[6], "-X");
         assert!(args.contains(&"--split".to_string()));
+        assert_eq!(&args[args.len() - 2..], &["-x", "1"]);
         let no_v6 = engine_args(1080, false, "soft", "");
         assert!(!no_v6.contains(&"-X".to_string()));
     }

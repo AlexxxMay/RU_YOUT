@@ -814,6 +814,30 @@ ssize_t tcp_send_hook(struct poolhd *pool,
 }
 
 
+/* Первые байты ответа нужны для диагностики: TLS alert begins with
+ * 15 03 ..., а повторный HTTP CONNECT response begins with "HTTP/1.1".
+ * Log only a fixed header, never the TLS payload or private URLs. */
+static void log_tls_recv_head(struct eval *val, const char *data, ssize_t n)
+{
+    if (params.debug < LOG_S || n <= 0 || !val->pair || !val->pair->mark)
+        return;
+    /* recv_count is incremented immediately before this hook.  Thus this is
+     * the first remote read of the TLS connection, not every data chunk. */
+    if (val->recv_count != n)
+        return;
+    size_t count = (size_t)n < 16 ? (size_t)n : 16;
+    char hex[33];
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < count; i++) {
+        unsigned char byte = (unsigned char)data[i];
+        hex[i * 2] = digits[byte >> 4];
+        hex[i * 2 + 1] = digits[byte & 15];
+    }
+    hex[count * 2] = 0;
+    LOG(LOG_S, "tls-recv: fd=%d, n=%zd, head=%s\n", val->fd, n, hex);
+}
+
+
 ssize_t tcp_recv_hook(struct poolhd *pool, 
         struct eval *val, struct buffer *buff)
 {
@@ -828,6 +852,8 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
         return handle_err(pool, val, get_e());
     }
     val->recv_count += n;
+    if (val->flag == FLAG_CONN)
+        log_tls_recv_head(val, buff->data, n);
     
     if (val->round_sent == 0) {
         val->round_count++;

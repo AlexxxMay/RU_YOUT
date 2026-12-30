@@ -12,20 +12,28 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[derive(Clone)]
+struct ProbeRecord {
+    label: String,
+    check: (bool, String),
+    trace: String,
+    log: String,
+}
+
 /// Запускает проверки и возвращает готовый текст отчёта.
 pub fn run(proxy_port: u16, strategy_title: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
+    let mut main_probes: Vec<ProbeRecord> = Vec::new();
     lines.push("== Диагностика RU_YOUT ==".to_string());
     lines.push(format!("Стратегия: {}", strategy_title));
 
-    // 1. Лог движка: версия движка и fake-пакеты
+    // Читаем оба лога: newest_log_path() Alone мог выбрать старый root-лог.
     lines.push(format!("1. Движок обхода (лог): {}", engine_log_summary()));
+    lines.push(format!("1a. Процессы движка: {}", engine_processes()));
 
-    // 2. Файлы /etc/resolver
     let resolver = resolver_file_check();
     lines.push(format!("2. Файл /etc/resolver/youtube.com: {}", resolver.1));
 
-    // 3. Прокси-порт слушает?
     let proxy = port_listening(proxy_port);
     let owner = if proxy.0 {
         netutil::port_owner(proxy_port)
@@ -38,17 +46,20 @@ pub fn run(proxy_port: u16, strategy_title: &str) -> String {
         if proxy.0 {
             match owner {
                 Some(o) => format!("OK — порт принимает соединения (владелец: {})", o),
-                None => "OK — порт принимает соединения \
-                    (владелец не виден из пользовательского контекста — \
-                    вероятно, это root-движок: выключите и включите снова)".to_string(),
+                None => "OK — порт принимает соединения; владелец не виден из пользовательского \
+                    контекста (это не доказывает root-запуск)".to_string(),
             }
         } else {
             "ОШИБКА — не слушает".to_string()
         }
     ));
 
-    // 4. DNS через локальный DoH-резолвер
-    let dns = query_local_dns_check("www.youtube.com", dns_server::LISTEN_PORT);
+    // Keep the actual address list, not just its formatted representation:
+    // the engine currently uses the first A record, while some Google IPs may
+    // behave differently on a filtered network.
+    let dns_details = query_local_dns_details("www.youtube.com", dns_server::LISTEN_PORT);
+    let dns = (dns_details.0, dns_details.1.clone());
+    let youtube_ips = dns_details.2.clone();
     lines.push(format!(
         "4. DNS через DoH-резолвер (127.0.0.1:{}): {}",
         dns_server::LISTEN_PORT,
@@ -57,10 +68,22 @@ pub fn run(proxy_port: u16, strategy_title: &str) -> String {
 
     if resolver.0 {
         let relay = query_local_dns_check("www.youtube.com", 53);
-        lines.push(format!("4a. DNS через релей (127.0.0.1:53): {}", format_check(&relay)));
+        let udp_owner = netutil::udp_port_owner(53);
+        let owner_note = match udp_owner {
+            Some(owner) => format!("; владелец UDP/53: {}", owner),
+            None => "; владелец UDP/53 не виден из пользовательского контекста".to_string(),
+        };
+        lines.push(format!(
+            "4a. DNS через релей (127.0.0.1:53): {}{}",
+            format_check(&relay),
+            owner_note
+        ));
     }
+    let video_dns_details = query_local_dns_details("googlevideo.com", dns_server::LISTEN_PORT);
+    let video_dns = (video_dns_details.0, video_dns_details.1.clone());
+    let video_ips = video_dns_details.2;
+    lines.push(format!("4b. DNS googlevideo.com через DoH: {}", format_check(&video_dns)));
 
-    // 5. TCP к youtube напрямую (без прокси)
     let tcp = tcp_check("www.youtube.com", 443, Duration::from_secs(6));
     lines.push(format!(
         "5. TCP к www.youtube.com:443 напрямую: {}",
@@ -70,65 +93,203 @@ pub fn run(proxy_port: u16, strategy_title: &str) -> String {
             format!("ОШИБКА — {}", tcp.1)
         }
     ));
-
-    // 6. HTTPS через прокси обхода
-    let via_proxy = youtube_proxy_check(proxy_port);
+    let video_tcp = tcp_check("googlevideo.com", 443, Duration::from_secs(6));
     lines.push(format!(
-        "6. YouTube через прокси RU_YOUT: {}",
-        format_check(&via_proxy)
+        "5a. TCP к googlevideo.com:443 напрямую: {}",
+        if video_tcp.0 {
+            "OK".to_string()
+        } else {
+            format!("ОШИБКА — {}", video_tcp.1)
+        }
     ));
-    let video_via_proxy = if proxy.0 {
-        googlevideo_proxy_check(proxy_port)
+
+    // Each probe snapshots both logs. The delta is attached to the exact
+    // curl result, so a timeout cannot be confused with an earlier request.
+    let via_proxy = if proxy.0 {
+        http_probe(
+            &mut main_probes,
+            "6. YouTube через прокси",
+            "https://www.youtube.com/generate_204",
+            Some(proxy_port),
+            8,
+            Some(204),
+            false,
+            None,
+        )
     } else {
         (false, "порт не слушает".to_string())
     };
+    let video_via_proxy = if proxy.0 {
+        http_probe(
+            &mut main_probes,
+            "6a. googlevideo.com через прокси",
+            "https://googlevideo.com/",
+            Some(proxy_port),
+            8,
+            None,
+            true,
+            None,
+        )
+    } else {
+        (false, "порт не слушает".to_string())
+    };
+    let direct = http_probe(
+        &mut main_probes,
+        "7. YouTube напрямую",
+        "https://www.youtube.com/generate_204",
+        None,
+        8,
+        Some(204),
+        false,
+        None,
+    );
+    let video_direct = http_probe(
+        &mut main_probes,
+        "7a. googlevideo.com напрямую",
+        "https://googlevideo.com/",
+        None,
+        8,
+        None,
+        true,
+        None,
+    );
+
+    // If hostname-based TLS fails, try every A record directly. --resolve
+    // preserves the original Host/SNI and therefore tests the IP, not a new
+    // certificate identity. Stop at the first success to keep the report fast.
+    let mut youtube_ip_probes = Vec::new();
+    if !youtube_ips.is_empty() && (!direct.0 || !via_proxy.0) {
+        for ip in youtube_ips {
+            let check = http_probe(
+                &mut youtube_ip_probes,
+                &format!("прямой HTTPS www.youtube.com через {}", ip),
+                "https://www.youtube.com/generate_204",
+                None,
+                4,
+                None,
+                true,
+                Some(ip.as_str()),
+            );
+            if check.0 {
+                break;
+            }
+        }
+    }
+    let mut video_ip_probes = Vec::new();
+    if !video_ips.is_empty() && (!video_direct.0 || !video_via_proxy.0) {
+        for ip in video_ips {
+            let check = http_probe(
+                &mut video_ip_probes,
+                &format!("прямой HTTPS googlevideo.com через {}", ip),
+                "https://googlevideo.com/",
+                None,
+                4,
+                None,
+                true,
+                Some(ip.as_str()),
+            );
+            if check.0 {
+                break;
+            }
+        }
+    }
+
+    let control = http_probe(
+        &mut main_probes,
+        "8. example.com напрямую",
+        "https://example.com/",
+        None,
+        8,
+        None,
+        false,
+        None,
+    );
+    let control_via_proxy = if proxy.0 {
+        http_probe(
+            &mut main_probes,
+            "9. example.com через прокси",
+            "https://example.com/",
+            Some(proxy_port),
+            8,
+            None,
+            false,
+            None,
+        )
+    } else {
+        (false, "порт не слушает".to_string())
+    };
+
+    lines.push(format!("6. YouTube через прокси RU_YOUT: {}", format_check(&via_proxy)));
     lines.push(format!(
         "6a. YouTube видеохост googlevideo.com через прокси: {}",
         format_check(&video_via_proxy)
     ));
-
-    // 7. HTTPS к youtube напрямую
-    let direct = http_check("https://www.youtube.com/generate_204", None, 8, Some(204));
-    lines.push(format!(
-        "7. YouTube напрямую (без прокси): {}",
-        format_check(&direct)
-    ));
-
-    // 8. Контрольный зарубежный хост напрямую
-    let control = http_check("https://example.com/", None, 8, None);
-    lines.push(format!(
-        "8. Контрольный сайт example.com напрямую: {}",
-        format_check(&control)
-    ));
-
-    let control_via_proxy = if proxy.0 {
-        http_check("https://example.com/", Some(proxy_port), 8, None)
-    } else {
-        (false, "порт не слушает".to_string())
-    };
+    if !youtube_ip_probes.is_empty() {
+        lines.push("6b. Прямой HTTPS www.youtube.com по каждому DNS-адресу (первый OK останавливает):".to_string());
+        for probe in &youtube_ip_probes {
+            lines.push(format!("  {}: {}", probe.label, format_check(&probe.check)));
+        }
+    }
+    lines.push(format!("7. YouTube напрямую (без прокси): {}", format_check(&direct)));
+    lines.push(format!("7a. googlevideo.com напрямую: {}", format_check(&video_direct)));
+    if !video_ip_probes.is_empty() {
+        lines.push("7b. Прямой HTTPS googlevideo.com по каждому DNS-адресу (первый OK останавливает):".to_string());
+        for probe in &video_ip_probes {
+            lines.push(format!("  {}: {}", probe.label, format_check(&probe.check)));
+        }
+    }
+    lines.push(format!("8. Контрольный сайт example.com напрямую: {}", format_check(&control)));
     lines.push(format!(
         "9. Контрольный сайт example.com через прокси: {}",
         format_check(&control_via_proxy)
     ));
 
-    // Хвост лога читается ПОСЛЕ всех запросов (0.0.16).
-    let log_tail = engine_log_tail(12);
     lines.push(String::new());
-    lines.push("-- Хвост лога движка --".to_string());
+    lines.push("-- Подробности curl и логи каждого запроса --".to_string());
+    for probe in &main_probes {
+        lines.push(format!("[{}] {}", probe.label, probe.check.1));
+        if !probe.trace.is_empty() {
+            lines.push(indent(&probe.trace));
+        }
+        if !probe.log.is_empty() {
+            lines.push(indent(&probe.log));
+        }
+    }
+
+    // Хвост лога читается ПОСЛЕ всех запросов. Оба файла показаны с метками,
+    // чтобы не смешивать старый root-сеанс и текущий пользовательский.
+    let log_tail = engine_log_tail(140);
+    lines.push(String::new());
+    lines.push("-- Хвост лога движка -- (root и user)".to_string());
     lines.push(log_tail.clone());
     lines.push(String::new());
     lines.push("-- Вывод --".to_string());
-    lines.push(verdict(
+    // Do not let an alert from an old root session override the result of the
+    // current probes. Fall back to the full tail only when no probe produced
+    // any new log lines (for example, startup failed before the first request).
+    let current_log = main_probes
+        .iter()
+        .map(|probe| probe.log.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let verdict_log = if current_log.trim().is_empty() {
+        log_tail.clone()
+    } else {
+        current_log
+    };
+    let mut result = verdict(
         proxy,
         dns,
-        log_tail,
+        verdict_log,
         tcp,
         via_proxy,
         video_via_proxy,
         direct,
         control,
         control_via_proxy,
-    ));
+    );
+    result = add_ip_matrix_verdict(result, &youtube_ip_probes, &video_ip_probes);
+    lines.push(result);
     lines.join("\n")
 }
 
@@ -164,16 +325,107 @@ fn port_listening(port: u16) -> (bool, String) {
     (netutil::port_listening(port), String::new())
 }
 
-/// Сводка по событиям DNS-релея и движка.
+#[derive(Clone, Default)]
+struct EngineLogSnapshot {
+    root: String,
+    user: String,
+}
+
+fn read_log(path: &str) -> String {
+    std::fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .unwrap_or_default()
+}
+
+fn engine_log_snapshot() -> EngineLogSnapshot {
+    EngineLogSnapshot {
+        root: read_log(engine::ROOT_LOG),
+        user: read_log(engine::USER_LOG),
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    format!("…{}", text.chars().skip(count - max_chars).collect::<String>())
+}
+
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("  {}", line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn log_delta(before: &EngineLogSnapshot) -> String {
+    let after = engine_log_snapshot();
+    let mut lines = Vec::new();
+    for (label, old, new) in [
+        ("root", &before.root, &after.root),
+        ("user", &before.user, &after.user),
+    ] {
+        let added: String = if old.is_empty() {
+            new.clone()
+        } else if let Some(rest) = new.strip_prefix(old.as_str()) {
+            rest.to_string()
+        } else {
+            // The engine was restarted and truncated its log. Keep the new
+            // tail rather than incorrectly reporting no events.
+            tail_chars(new, 16 * 1024)
+        };
+        let recent: Vec<&str> = added
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let start = recent.len().saturating_sub(18);
+        for line in &recent[start..] {
+            lines.push(format!("[{}] {}", label, line));
+        }
+    }
+    tail_chars(&lines.join("\n"), 7000)
+}
+
+fn engine_processes() -> String {
+    let output = match Command::new("/bin/ps")
+        .args(["-ax", "-o", "pid=,user=,comm="])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return "ps недоступен; PID-файлы: root={}, user={}".to_string(),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let comm = fields[2..].join(" ");
+        if engine::comm_is_engine(&comm) {
+            found.push(format!("pid={} user={} {}", fields[0], fields[1], comm));
+        }
+    }
+    if found.is_empty() {
+        format!(
+            "byedpi/ciadpi не найдены; PID-файлы: root={}, user={}",
+            read_log(engine::ROOT_PID).trim().to_string(),
+            read_log(engine::USER_PID).trim().to_string()
+        )
+    } else {
+        found.join("; ")
+    }
+}
+
+/// Сводка по событиям DNS-релея и движка. Both files are inspected because
+/// an old root process can leave a bind error while a new user process works.
 fn engine_log_summary() -> String {
-    let path = match engine::newest_log_path() {
-        Some(p) => p,
-        None => return "лог запуска системного движка недоступен".to_string(),
-    };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => return "лог запуска системного движка недоступен".to_string(),
-    };
+    let logs = engine_log_snapshot();
+    if logs.root.is_empty() && logs.user.is_empty() {
+        return "логи root/user движка недоступны или пусты".to_string();
+    }
+    let text = format!("{}\n{}", logs.root, logs.user);
     let relay_ok = text.contains("dns-relay: UDP");
     let relay_fail = text.contains("dns-relay: bind");
     let fake_sent = text
@@ -187,14 +439,20 @@ fn engine_log_summary() -> String {
         .find(|l| l.contains("sniffer:"))
         .map(|l| l.trim().to_string());
     let not_resolved = text.lines().filter(|l| l.contains("not resolved")).count();
+    let debug_events = text
+        .lines()
+        .filter(|l| {
+            l.contains("resolve:") || l.contains("new conn:") || l.contains("desync TCP:")
+                || l.contains("tls-recv:")
+        })
+        .count();
 
     let mut parts: Vec<String> = Vec::new();
-    parts.push(if relay_ok {
-        "DNS-релей активен (root)".to_string()
-    } else if relay_fail {
-        "релей :53 не смог занять порт — вероятно, остался старый движок".to_string()
-    } else {
-        "в логе нет подтверждения запуска DNS-релея".to_string()
+    parts.push(match (relay_ok, relay_fail) {
+        (true, true) => "в обоих логах есть bind :53 и успешный релей — возможны несколько запусков; см. процессы и метки root/user".to_string(),
+        (true, false) => "DNS-релей активен (root)".to_string(),
+        (false, true) => "релей :53 не смог занять порт; ответ на UDP/53 нужно сверить с владельцем порта".to_string(),
+        (false, false) => "в логе нет подтверждения запуска DNS-релея".to_string(),
     });
     if let Some(s) = sniffer {
         parts.push(s);
@@ -206,10 +464,12 @@ fn engine_log_summary() -> String {
     } else if raw_fail {
         parts.push("raw-отправка не удалась (нужен root)".to_string());
     } else {
-        parts.push(
-            "fake-сегментов в логе нет (соединений с TLS не было или стратегия без fake)"
-                .to_string(),
-        );
+        parts.push("fake-сегментов в логе нет (стратегия без fake или TLS-соединений не было)".to_string());
+    }
+    if debug_events == 0 {
+        parts.push("подробных resolve/connect/desync/TLS событий нет — нужен перезапуск движка новой сборкой с -x 1".to_string());
+    } else {
+        parts.push(format!("подробных событий движка: {}", debug_events));
     }
     if not_resolved > 0 {
         parts.push(format!("ошибок резолвинга: {}", not_resolved));
@@ -218,21 +478,38 @@ fn engine_log_summary() -> String {
 }
 
 fn engine_log_tail(max_lines: usize) -> String {
-    let text = engine::read_engine_log_tail(64 * 1024);
-    if text.trim().is_empty() {
-        return "(лог пуст)".to_string();
+    let logs = engine_log_snapshot();
+    if logs.root.is_empty() && logs.user.is_empty() {
+        return "(логи пусты)".to_string();
     }
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+    let mut lines = Vec::new();
+    for (label, text) in [("root", logs.root), ("user", logs.user)] {
+        if text.is_empty() {
+            continue;
+        }
+        let recent: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+        let start = recent.len().saturating_sub(max_lines / 2);
+        lines.push(format!("[{}]", label));
+        lines.extend(recent[start..].iter().map(|line| line.to_string()));
+    }
+    if lines.is_empty() {
+        "(логи пусты)".to_string()
+    } else {
+        lines.join("\n")
+    }
 }
 
 /// Проверка локального резолвера UDP-запросом.
-fn query_local_dns_check(name: &str, port: u16) -> (bool, String) {
+fn query_local_dns_details(name: &str, port: u16) -> (bool, String, Vec<String>) {
     match netutil::query_local_dns(name, port) {
-        Ok(ips) => (true, format!("{} → {}", name, ips.join(", "))),
-        Err(detail) => (false, detail),
+        Ok(ips) => (true, format!("{} → {}", name, ips.join(", ")), ips),
+        Err(detail) => (false, detail, Vec::new()),
     }
+}
+
+fn query_local_dns_check(name: &str, port: u16) -> (bool, String) {
+    let (ok, detail, _) = query_local_dns_details(name, port);
+    (ok, detail)
 }
 
 fn tcp_check(host: &str, port: u16, timeout: Duration) -> (bool, String, bool) {
@@ -271,14 +548,45 @@ fn http_check_inner(
     expected: Option<u16>,
     allow_any_http: bool,
 ) -> (bool, String) {
+    let (ok, detail, _) = http_check_detailed(url, proxy, timeout, expected, allow_any_http, None);
+    (ok, detail)
+}
+
+fn curl_resolve_arg(url: &str, ip: &str) -> Option<String> {
+    let authority = url.strip_prefix("https://")?.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    Some(format!("{}:{}:{}", host, port, ip))
+}
+
+/// Returns the ordinary result plus a bounded, privacy-conscious curl trace.
+/// The trace is important here: exit 28 alone does not say whether CONNECT,
+/// TCP, or the TLS handshake timed out.
+fn http_check_detailed(
+    url: &str,
+    proxy: Option<u16>,
+    timeout: u32,
+    expected: Option<u16>,
+    allow_any_http: bool,
+    resolve_ip: Option<&str>,
+) -> (bool, String, String) {
     let mut cmd = Command::new(curl_binary());
     cmd.arg("-sS")
+        .arg("-v")
         .arg("--max-time")
         .arg(timeout.to_string())
         .arg("-o")
         .arg("/dev/null")
         .arg("-w")
-        .arg("%{http_code}");
+        .arg(concat!(
+            "\nRU_YOUT_HTTP=%{http_code}",
+            "\nRU_YOUT_REMOTE=%{remote_ip}:%{remote_port}",
+            "\nRU_YOUT_TIMES=connect:%{time_connect};app:%{time_appconnect};total:%{time_total}\n"
+        ));
+    if let Some(ip) = resolve_ip {
+        if let Some(arg) = curl_resolve_arg(url, ip) {
+            cmd.arg("--resolve").arg(arg);
+        }
+    }
     match proxy {
         Some(port) => {
             cmd.arg("--proxy").arg(format!("http://127.0.0.1:{}", port));
@@ -290,13 +598,29 @@ fn http_check_inner(
         }
     }
     cmd.arg(url);
-    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null());
     let output = match cmd.output() {
-        Ok(o) => o,
-        Err(e) => return (false, format!("curl: {}", e)),
+        Ok(output) => output,
+        Err(error) => {
+            let detail = format!("curl: {}", error);
+            return (false, detail.clone(), detail);
+        }
     };
-    let code_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let http_code: u16 = code_text.parse().unwrap_or(0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut http_code: u16 = 0;
+    let mut metrics = String::new();
+    for line in stdout.lines() {
+        if let Some(value) = line.strip_prefix("RU_YOUT_HTTP=") {
+            http_code = value.trim().parse().unwrap_or(0);
+        } else if line.starts_with("RU_YOUT_REMOTE=") || line.starts_with("RU_YOUT_TIMES=") {
+            if !metrics.is_empty() {
+                metrics.push(';');
+            }
+            metrics.push_str(line);
+        }
+    }
+    let trace = curl_trace(&stderr, &metrics);
     if output.status.success() && http_code != 0 {
         let ok = if allow_any_http {
             true
@@ -306,10 +630,71 @@ fn http_check_inner(
                 None => (200..400).contains(&http_code),
             }
         };
-        return (ok, format!("HTTP {}", http_code));
+        return (ok, format!("HTTP {}", http_code), trace);
     }
     let curl_code = output.status.code().unwrap_or(-1);
-    (false, curl_error(curl_code))
+    (
+        false,
+        curl_error_with_trace(curl_code, &trace, proxy.is_some()),
+        trace,
+    )
+}
+
+fn curl_trace(stderr: &str, metrics: &str) -> String {
+    let mut lines = Vec::new();
+    for raw in stderr.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("proxy env variable")
+            || trimmed.contains("Authorization:")
+            || trimmed.contains("Cookie:")
+        {
+            continue;
+        }
+        // Request/response headers other than CONNECT and the HTTP status are
+        // not needed and may contain credentials. Keep all diagnostic '*' and
+        // curl error lines, which contain the TLS/alert/timeout evidence.
+        if (trimmed.starts_with("> ") || trimmed.starts_with("< "))
+            && !trimmed.starts_with("> CONNECT")
+            && !trimmed.starts_with("< HTTP")
+        {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    let mut text = String::new();
+    if !metrics.is_empty() {
+        text.push_str("metrics: ");
+        text.push_str(metrics);
+        text.push('\n');
+    }
+    text.push_str(&lines.join("\n"));
+    tail_chars(text.trim(), 5000).to_string()
+}
+
+fn http_probe(
+    probes: &mut Vec<ProbeRecord>,
+    label: &str,
+    url: &str,
+    proxy: Option<u16>,
+    timeout: u32,
+    expected: Option<u16>,
+    allow_any_http: bool,
+    resolve_ip: Option<&str>,
+) -> (bool, String) {
+    let before = engine_log_snapshot();
+    let (ok, detail, trace) =
+        http_check_detailed(url, proxy, timeout, expected, allow_any_http, resolve_ip);
+    let log = log_delta(&before);
+    let check = (ok, detail);
+    probes.push(ProbeRecord {
+        label: label.to_string(),
+        check: check.clone(),
+        trace,
+        log,
+    });
+    check
 }
 
 fn curl_error(code: i32) -> String {
@@ -323,6 +708,30 @@ fn curl_error(code: i32) -> String {
         52 => "пустой ответ сервера".to_string(),
         5 => "прокси недоступен".to_string(),
         other => format!("curl error {}", other),
+    }
+}
+
+fn curl_error_with_trace(code: i32, trace: &str, via_proxy: bool) -> String {
+    let lower = trace.to_lowercase();
+    let tls_started = lower.contains("tls") || lower.contains("ssl") || lower.contains("alpn");
+    match code {
+        7 if via_proxy => "локальный прокси отклонил соединение".to_string(),
+        28 if via_proxy && !tls_started
+            && (lower.contains("proxy connect") || lower.contains("connect to 127.0.0.1")) =>
+        {
+            "таймаут при CONNECT к локальному прокси (до TLS)".to_string()
+        }
+        28 if tls_started => "таймаут во время TLS handshake".to_string(),
+        28 => "таймаут".to_string(),
+        35 | 51 | 60 | 77 | 82 | 91 => {
+            if tls_started {
+                "TLS-ошибка handshake (точная строка — в curl trace)".to_string()
+            } else {
+                curl_error(code)
+            }
+        }
+        56 if tls_started => "TLS-соединение сброшено (точная строка — в curl trace)".to_string(),
+        _ => curl_error(code),
     }
 }
 
@@ -346,6 +755,36 @@ pub fn googlevideo_proxy_check(port: u16) -> (bool, String) {
 // Вердикт
 // ---------------------------------------------------------------------------
 
+fn tls_heads(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|line| line.contains("tls-recv:"))
+        .filter_map(|line| line.split("head=").nth(1))
+        .map(|head| head.chars().take_while(|c| c.is_ascii_hexdigit()).collect())
+        .collect()
+}
+
+fn add_ip_matrix_verdict(
+    base: String,
+    youtube: &[ProbeRecord],
+    video: &[ProbeRecord],
+) -> String {
+    for (name, probes) in [("www.youtube.com", youtube), ("googlevideo.com", video)] {
+        if let Some(probe) = probes.iter().find(|probe| probe.check.0) {
+            return format!(
+                "Прямой HTTPS {} прошёл через {} ({}). Движок может выбирать другой, первый DNS-адрес; сверьте его new conn addr с этим списком.\n{}",
+                name, probe.label, probe.check.1, base
+            );
+        }
+        if !probes.is_empty() {
+            return format!(
+                "Все проверенные прямые HTTPS-адреса {} не прошли. Это указывает на прямую сеть/TLS или DNS, а не только на RU_YOUT proxy; смотрите точные curl trace.\n{}",
+                name, base
+            );
+        }
+    }
+    base
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verdict(
     proxy: (bool, String),
@@ -358,6 +797,13 @@ fn verdict(
     control: (bool, String),
     control_via_proxy: (bool, String),
 ) -> String {
+    let tls_heads = tls_heads(&log_tail);
+    if tls_heads.iter().any(|head| head.starts_with("4854")) {
+        return "В TLS-поток попал HTTP-ответ (первые байты 48 54 ...). Это признак повторного CONNECT/HTTP response внутри туннеля, а не обычного TLS alert.";
+    }
+    if tls_heads.iter().any(|head| head.starts_with("1503")) {
+        return "Движок видит TLS alert (первые байты 15 03 ...). Сверьте direct IP-матрицу: если она тоже падает, проблема не только в прокси; если direct работает, проверяйте изменённый ClientHello и авто-reconnect.";
+    }
     if via_proxy.0 && !video_via_proxy.0 {
         return format!(
             "Сайт YouTube через прокси доступен, но видеохост googlevideo.com не прошёл проверку: {}. \
@@ -467,6 +913,36 @@ mod tests {
         );
         assert!(report.contains("googlevideo.com"));
         assert!(report.contains("fragmented ClientHello"));
+    }
+
+    #[test]
+    fn curl_resolve_preserves_host_and_sni() {
+        assert_eq!(
+            curl_resolve_arg("https://www.youtube.com/generate_204", "142.251.153.4"),
+            Some("www.youtube.com:443:142.251.153.4".to_string())
+        );
+        assert_eq!(curl_resolve_arg("http://example.com/", "192.0.2.1"), None);
+    }
+
+    #[test]
+    fn curl_trace_keeps_tls_but_hides_proxy_credentials() {
+        let trace = curl_trace(
+            "* Uses proxy env variable https_proxy == 'http://user:secret@proxy'\n* TLS alert received\ncurl: (35) TLS error\n> GET /private HTTP/1.1\n",
+            "RU_YOUT_HTTP=000",
+        );
+        assert!(trace.contains("TLS alert received"));
+        assert!(trace.contains("curl: (35)"));
+        assert!(!trace.contains("secret"));
+        assert!(!trace.contains("/private"));
+    }
+
+    #[test]
+    fn tls_heads_detect_alert_and_http_response() {
+        let heads = tls_heads(
+            "[root] tls-recv: fd=8, n=7, head=150303000202460\n[user] tls-recv: fd=9, n=17, head=48545450302e31",
+        );
+        assert!(heads.iter().any(|head| head.starts_with("1503")));
+        assert!(heads.iter().any(|head| head.starts_with("4854")));
     }
 
     #[test]
