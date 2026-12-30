@@ -853,7 +853,7 @@ fn verdict(
         return format!(
             "Сайт YouTube через прокси доступен, но видеохост googlevideo.com не прошёл проверку: {}. \
 Это отделяет проблему видео от загрузки сайта/thumbnails. Сравните прямой TLS и TLS через прокси, \
-проверьте изменённый ClientHello и IPv4-only; отправьте пункт 6a, trace и хвост лога.",
+проверьте fragmented ClientHello и IPv4-only; отправьте пункт 6a, trace и хвост лога.",
             video_via_proxy.1
         );
     }
