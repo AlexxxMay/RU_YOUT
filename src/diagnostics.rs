@@ -799,10 +799,10 @@ fn verdict(
 ) -> String {
     let tls_heads = tls_heads(&log_tail);
     if tls_heads.iter().any(|head| head.starts_with("4854")) {
-        return "В TLS-поток попал HTTP-ответ (первые байты 48 54 ...). Это признак повторного CONNECT/HTTP response внутри туннеля, а не обычного TLS alert.";
+        return "В TLS-поток попал HTTP-ответ (первые байты 48 54 ...). Это признак повторного CONNECT/HTTP response внутри туннеля, а не обычного TLS alert.".to_string();
     }
     if tls_heads.iter().any(|head| head.starts_with("1503")) {
-        return "Движок видит TLS alert (первые байты 15 03 ...). Сверьте direct IP-матрицу: если она тоже падает, проблема не только в прокси; если direct работает, проверяйте изменённый ClientHello и авто-reconnect.";
+        return "Движок видит TLS alert (первые байты 15 03 ...). Сверьте direct IP-матрицу: если она тоже падает, проблема не только в прокси; если direct работает, проверяйте изменённый ClientHello и авто-reconnect.".to_string();
     }
     if via_proxy.0 && !video_via_proxy.0 {
         return format!(
