@@ -14,6 +14,12 @@
   видеохостом. Локальные smoke-тесты проверяют fragmented/multi-record TLS и HTTP.
 - Добавлены unit-тесты парсера и smoke-тест фрагментированного трафика;
   анализ Zapret2 и границы macOS-переноса задокументированы в `docs/ZAPRET2.md`.
+- **Linux fake-сегменты не портят retransmit.** Shared page mapping,
+  bounded restoration после send queue и короткий hold сохраняют fake bytes
+  до transmission; повторная передача содержит исходный ClientHello. Неполный
+  nonblocking send/splice больше не отбрасывает хвост буфера: после short send
+  оставшиеся байты отправляются original `send()`, а TTL/MD5 восстанавливаются
+  до fallback.
 
 ## 0.1.3 — 2026-12-23
 

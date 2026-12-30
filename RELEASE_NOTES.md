@@ -15,6 +15,11 @@
   по-прежнему требуют проверки на реальном подключении.
 - Добавлены unit-тесты парсера и локальные smoke-тесты fragmented/multi-record
   TLS и HTTP. Подробный разбор Zapret2: `docs/ZAPRET2.md`.
+- Linux fake-сегменты теперь безопасно восстанавливают исходные bytes после
+  transmission и не теряют непосланный хвост при nonblocking send/splice.
+  После short send оставшиеся байты отправляются original `send()`, а TTL/MD5
+  восстанавливаются до fallback. Это engine-level fix; реальная сеть
+  провайдера отдельно не проверялась.
 
 ---
 

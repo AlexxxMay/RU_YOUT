@@ -11,6 +11,8 @@
     #include <sys/time.h>
     #include <sys/socket.h>
     #include <sys/mman.h>
+    #include <sys/ioctl.h>
+    #include <time.h>
     #include <arpa/inet.h>
     #include <fcntl.h>
     
@@ -19,6 +21,7 @@
     #else
     #include <linux/tcp.h>
     #include <linux/filter.h>
+    #include <linux/sockios.h>
     #endif
 #else
     #include <winsock2.h>
@@ -74,31 +77,56 @@ static int drop_sack(int fd)
 }
 
 
-static bool sock_has_notsent(int sfd)
+/* SIOCOUTQNSD is write_seq - snd_nxt: bytes written but not yet handed
+ * to the IP layer.  Prefer it over TCP_INFO; Android and restricted
+ * containers can deny the ioctl, so retain the TCP_INFO fallback. */
+static int sock_unsent_bytes(int sfd, unsigned int *value)
 {
+    #ifdef SIOCOUTQNSD
+    int n = 0;
+    if (ioctl(sfd, SIOCOUTQNSD, &n) == 0) {
+        *value = (unsigned int)n;
+        return 0;
+    }
+    #endif
+    /* Older kernels and seccomp profiles may not implement this ioctl.
+     * TCP_INFO is the portable fallback; if both queries fail, the caller
+     * conservatively keeps the fake page alive. */
     struct tcp_info tcpi;
     socklen_t ts = sizeof(tcpi);
-    
-    if (getsockopt(sfd, IPPROTO_TCP,
-            TCP_INFO, (char *)&tcpi, &ts) < 0) {
-        perror("getsockopt TCP_INFO");
-        return 0;
+    memset(&tcpi, 0, sizeof(tcpi));
+    if (getsockopt(sfd, IPPROTO_TCP, TCP_INFO, (char *)&tcpi, &ts) < 0) {
+        uniperror("getsockopt TCP_INFO");
+        return -1;
     }
-    if (tcpi.tcpi_state != 1) {
-        LOG(LOG_E, "state: %d\n", tcpi.tcpi_state);
-        return 0;
-    }
-    if (ts <= offsetof(struct tcp_info, tcpi_notsent_bytes)) {
+    if (ts < offsetof(struct tcp_info, tcpi_notsent_bytes)
+            + sizeof(tcpi.tcpi_notsent_bytes)) {
         LOG(LOG_E, "tcpi_notsent_bytes not provided\n");
-        return 0;
+        return -1;
     }
-    return tcpi.tcpi_notsent_bytes != 0;
+    *value = tcpi.tcpi_notsent_bytes;
+    return 0;
+}
+
+
+static bool sock_has_notsent(int sfd)
+{
+    unsigned int unsent = 0;
+    /* An unknown queue state is not permission to overwrite a page which
+     * the kernel can still transmit.  The caller treats this as busy. */
+    if (sock_unsent_bytes(sfd, &unsent) < 0) {
+        return true;
+    }
+    return unsent != 0;
 }
 
 
 static char *alloc_pktd(size_t n)
 {
-    char *p = mmap(0, n, PROT_WRITE | PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+    /* The socket send queue can retain references to these pages.  A
+     * shared anonymous mapping also prevents a later fork from leaving
+     * the kernel reference on a private copy containing fake bytes. */
+    char *p = mmap(0, n, PROT_WRITE | PROT_READ, MAP_SHARED | MAP_ANONYMOUS, 0, 0);
     return p == MAP_FAILED ? 0 : p;
 }
 #else
@@ -106,6 +134,33 @@ static char *alloc_pktd(size_t n)
 
 #define alloc_pktd(n) malloc(n)
 #endif
+
+#ifdef __linux__
+#define free_pktd(p, n) munmap((p), (n))
+#else
+#define free_pktd(p, n) free(p)
+#endif
+
+
+/* Linux keeps a successfully spliced packet alive until restore_state().
+ * If no send was registered (including a zero-length fake), release it here. */
+static void release_tcp_fake(struct eval *val, struct packet pkt)
+{
+    ssize_t allocation = pkt.alloc_size > 0 ? pkt.alloc_size : pkt.size;
+    if (pkt.data && allocation <= 0) {
+        return;
+    }
+    #ifdef __linux__
+    if (val->restore_fake_base != pkt.data && pkt.data) {
+        free_pktd(pkt.data, (size_t)allocation);
+    }
+    #else
+    (void)val;
+    if (pkt.data) {
+        free_pktd(pkt.data, (size_t)allocation);
+    }
+    #endif
+}
 
 
 static struct packet get_tcp_fake(const char *buffer, ssize_t n,
@@ -122,51 +177,94 @@ static struct packet get_tcp_fake(const char *buffer, ssize_t n,
         }
         pkt = info->type == IS_HTTP ? fake_http : fake_tls;
     }
+    if (n <= 0 || pkt.size <= 0 || !pkt.data) {
+        pkt.data = 0;
+        return pkt;
+    }
+
+    /* p always has room for either source packet.  change_tls_sni is
+     * transactional and never grows the source in this bounded API. */
     ssize_t ps = n > pkt.size ? n : pkt.size;
-    
-    char *p = alloc_pktd(ps);
+    char *p = alloc_pktd((size_t)ps);
     if (!p) {
         uniperror("malloc/mmap");
-        pkt.data = 0; return pkt;
+        pkt.data = 0;
+        return pkt;
     }
+    memset(p, 0, (size_t)ps);
     const char *sni = 0;
-    if (opt->fake_sni_count) {
+    if (opt->fake_sni_count > 0 && opt->fake_sni_list) {
         sni = opt->fake_sni_list[rand() % opt->fake_sni_count];
     }
-    do {
-        ssize_t f_size = opt->fake_tls_size;
-        if (f_size < 0) {
-            f_size = n + f_size;
+
+    ssize_t f_size = opt->fake_tls_size;
+    if (f_size < 0) {
+        f_size = f_size < -n ? 0 : n + f_size;
+    }
+    if (f_size > n || f_size <= 0) {
+        f_size = n;
+    }
+
+    bool use_orig = (opt->fake_mod & FM_ORIG) && info->type == IS_HTTPS;
+    ssize_t source_size = use_orig ? n : pkt.size;
+    if (source_size <= 0 || source_size > ps) {
+        free_pktd(p, (size_t)ps);
+        pkt.data = 0;
+        return pkt;
+    }
+    if (use_orig) {
+        memcpy(p, buffer, (size_t)n);
+    }
+    else {
+        memcpy(p, pkt.data, (size_t)pkt.size);
+    }
+    ssize_t out_size = source_size;
+
+    if (sni) {
+        bool sni_changed = false;
+        /* msize is a maximum, not a request to grow a static fake packet. */
+        ssize_t target_size = f_size < source_size ? f_size : source_size;
+        if (target_size <= 0) {
+            target_size = source_size;
         }
-        if (f_size > n || f_size <= 0) {
-            f_size = n;
-        }
-        if ((opt->fake_mod & FM_ORIG) && info->type == IS_HTTPS) {
-            memcpy(p, buffer, n);
-            
-            if (!sni || !change_tls_sni(sni, p, n, f_size)) {
-                break;
+        if (change_tls_sni(sni, p, source_size, target_size) == 0
+                && source_size >= 5) {
+            ssize_t record_size = (ssize_t)ANTOHS(p, 3) + 5;
+            if (record_size >= 5 && record_size <= source_size) {
+                /* The record header, not the allocation capacity, is the
+                 * actual fake segment length after resizing/removal. */
+                out_size = record_size;
+                sni_changed = true;
             }
-            LOG(LOG_E, "change sni error\n");
         }
-        memcpy(p, pkt.data, pkt.size);
-        if (sni && change_tls_sni(sni, p, pkt.size, f_size) < 0) {
-            break;
+        if (!sni_changed) {
+            /* A failed transformation must not expose a partially resized
+             * packet.  The public modifier is transactional; copy once more
+             * to keep this fallback correct if its implementation changes. */
+            if (use_orig) {
+                memcpy(p, buffer, (size_t)n);
+            }
+            else {
+                memcpy(p, pkt.data, (size_t)pkt.size);
+            }
+            out_size = source_size;
         }
-    } while(0);
-    
+    }
+
     if (opt->fake_mod & FM_RAND) {
-        randomize_tls(p, ps);
+        randomize_tls(p, out_size);
     }
     pkt.data = p;
     pkt.size = ps;
-    
+    pkt.alloc_size = ps;
+    pkt.send_size = out_size;
+
     if (opt->fake_offset.m) {
-        pkt.off = gen_offset(opt->fake_offset.pos, 
+        pkt.off = gen_offset(opt->fake_offset.pos,
             opt->fake_offset.flag, buffer, n, 0, info);
-        if (pkt.off > pkt.size || pkt.off < 0) {
-            pkt.off = 0;
-        }
+    }
+    if (pkt.off > pkt.send_size || pkt.off < 0) {
+        pkt.off = 0;
     }
     return pkt;
 }
@@ -198,21 +296,44 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
         long pos, const struct desync_params *opt, struct packet pkt)
 {
     int fds[2];
+    if (pos <= 0) {
+        return 0;
+    }
+    ssize_t available = pkt.send_size - pkt.off;
+    if (available <= 0) {
+        return send(val->fd, buffer, (size_t)pos, 0);
+    }
+    size_t fake_len = (size_t)pos;
+    if ((ssize_t)fake_len > available) {
+        fake_len = (size_t)available;
+    }
+    unsigned int unsent = 0;
+    if (sock_unsent_bytes(val->fd, &unsent) < 0) {
+        /* Without an observer we cannot safely keep a low TTL until the
+         * fake leaves TCP.  Degrade to a normal original send. */
+        LOG(LOG_S, "fake send queue observer unavailable; using original segment\n");
+        return send(val->fd, buffer, (size_t)pos, 0);
+    }
+    if (unsent != 0) {
+        /* Lowering TTL now would also affect earlier queued bytes. */
+        return ERR_WAIT;
+    }
     if (pipe(fds) < 0) {
         uniperror("pipe");
         return -1;
     }
-    size_t ms = pos > pkt.size ? pos : pkt.size;
     ssize_t ret = -1;
-    
-    val->restore_orig = buffer;
-    val->restore_orig_len = pos;
-    
+
+    val->restore_fake = 0;
+    val->restore_fake_base = 0;
+    val->restore_fake_len = 0;
+    val->restore_orig = 0;
+    val->restore_orig_len = 0;
+
     while (1) {
         char *p = pkt.data + pkt.off;
-        val->restore_fake = p;
-        val->restore_fake_len = pkt.size;
-        
+        val->restore_orig = buffer;
+
         if (setttl(val->fd, opt->ttl ? opt->ttl : DEFAULT_TTL) < 0) {
             break;
         }
@@ -221,12 +342,30 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
             break;
         }
         val->restore_md5 = opt->md5sig;
-        
-        struct iovec vec = { .iov_base = p, .iov_len = pos };
-        
+
+        struct iovec vec = { .iov_base = p, .iov_len = fake_len };
+
         ssize_t len = vmsplice(fds[1], &vec, 1, SPLICE_F_GIFT);
         if (len < 0) {
-            uniperror("vmsplice");
+            int error = get_e();
+            if (error == EINVAL) {
+                /* Some kernels reject an unaligned GIFT iovec.  No page was
+                 * queued in that case.  Restore TTL/MD5 before sending the
+                 * original bytes; otherwise even an original segment could
+                 * be dropped or authenticated with the fake socket options. */
+                val->restore_orig_len = 0;
+                LOG(LOG_S, "vmsplice GIFT unavailable; using original segment\n");
+                if (restore_state(val) < 0) {
+                    ret = -1;
+                }
+                else {
+                    ret = send(val->fd, buffer, (size_t)pos, 0);
+                }
+            }
+            else {
+                errno = error;
+                uniperror("vmsplice");
+            }
             break;
         }
         len = splice(fds[0], 0, val->fd, 0, len, 0);
@@ -234,6 +373,15 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
             uniperror("splice");
             break;
         }
+        /* Register the mapping only after the kernel accepted the splice.
+         * On every earlier error release_tcp_fake() can free it immediately. */
+        val->restore_fake = p;
+        val->restore_fake_base = pkt.data;
+        val->restore_fake_len = (size_t)(pkt.alloc_size > 0
+            ? pkt.alloc_size : pkt.size);
+        /* Only bytes actually queued for the wire need to be restored for
+         * retransmission; a short fake must not restore an unwritten tail. */
+        val->restore_orig_len = (size_t)len;
         ret = len;
         break;
     }
@@ -729,7 +877,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
         } else {
         our_seq = e->our_seq;
         our_ack = e->our_ack;
-        ssize_t flen = pkt.size - pkt.off;
+        ssize_t flen = pkt.send_size - pkt.off;
         if (flen > pos) flen = pos;
         if (flen < 0) flen = 0;
         uint8_t ttl = opt->ttl ? (uint8_t)opt->ttl : DEFAULT_TTL;
@@ -821,7 +969,7 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
         return -1;
     }
     s->tfile = hfile;
-    ssize_t len = -1, ps = pkt.size - pkt.off;
+    ssize_t len = -1, ps = pkt.send_size - pkt.off;
     
     while (1) {
         DWORD wrtcnt = 0;
@@ -882,24 +1030,73 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
 }
 #endif
 
-static void restore_state(struct eval *val)
+#ifdef __linux__
+static void fake_transmission_hold(void)
 {
+    /* SIOCOUTQNSD==0 means TCP accepted the bytes, not that a qdisc or
+     * driver has consumed them.  Keep the fake page and low TTL for the
+     * same conservative hold used by current desync implementations. */
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+    while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {
+    }
+}
+#endif
+
+
+int restore_state(struct eval *val)
+{
+    int result = 0;
     #ifdef __linux__
-    if (val->restore_fake) {
-        memcpy(val->restore_fake, 
-            val->restore_orig, val->restore_orig_len);
-        munmap(val->restore_fake, val->restore_fake_len);
-        val->restore_fake = 0;
+    if (val->restore_fake && val->restore_orig_len > 0) {
+        fake_transmission_hold();
+    }
+    if (val->restore_fake && val->restore_fake_base && val->restore_orig) {
+        size_t fake_off = (size_t)(val->restore_fake
+            - val->restore_fake_base);
+        size_t restore_len = val->restore_orig_len;
+        if (fake_off <= val->restore_fake_len) {
+            size_t available = val->restore_fake_len - fake_off;
+            if (restore_len > available) {
+                restore_len = available;
+            }
+            memcpy(val->restore_fake, val->restore_orig, restore_len);
+        }
     }
     if (val->restore_md5) {
-        set_md5sig(val->fd, 0);
-        val->restore_md5 = 0;
+        if (set_md5sig(val->fd, 0) < 0) {
+            result = -1;
+        }
+        else {
+            val->restore_md5 = 0;
+        }
     }
     #endif
-    if (val->restore_ttl) {
-        setttl(val->fd, params.def_ttl);
-        val->restore_ttl = 0;
+    #ifndef _WIN32
+    /* Only the Linux sender registers a mapping.  Keep this fallback for
+     * partially constructed error states without assuming pkt.data is the
+     * page-aligned mmap base. */
+    if (val->restore_fake_base) {
+        if (munmap(val->restore_fake_base, val->restore_fake_len) < 0) {
+            uniperror("munmap");
+            result = -1;
+        }
+        else {
+            val->restore_fake_base = 0;
+        }
     }
+    #endif
+    val->restore_fake = 0;
+    val->restore_orig = 0;
+    val->restore_orig_len = 0;
+    if (val->restore_ttl) {
+        if (setttl(val->fd, params.def_ttl) < 0) {
+            result = -1;
+        }
+        else {
+            val->restore_ttl = 0;
+        }
+    }
+    return result;
 }
 
 
@@ -936,6 +1133,7 @@ static void init_proto_info(
         size_t host_pos = 0, host_end = 0, host_mid = 0;
         info->host_len = tls_client_hello_host(buffer, n,
             host, sizeof(host), &host_pos, &host_end, &host_mid);
+
         if (info->host_len) {
             info->type = IS_HTTPS;
             info->host_pos = (int)host_pos;
@@ -1071,6 +1269,20 @@ ssize_t desync(struct poolhd *pool,
     struct proto_info info = { 0 };
     
     int sfd = val->fd;
+
+    /* A previous fake/disorder part may have returned to the event loop
+     * while its pages were still unsent.  Do not tamp or send the real tail
+     * until that part has left TCP and restore_state() has run. */
+    if (val->restore_fake || val->restore_ttl || val->restore_md5) {
+        if (sock_has_notsent(sfd)) {
+            set_timer(pool, val, params.await_int, TV_DELAY);
+            *wait = true;
+            return 0;
+        }
+        if (restore_state(val) < 0) {
+            return -1;
+        }
+    }
     
     char *buffer = buff->data;
     size_t bfsize = buff->size;
@@ -1078,11 +1290,13 @@ ssize_t desync(struct poolhd *pool,
     
     ssize_t skip = val->pair->round_sent;
     unsigned int part_skip = val->pair->part_sent;
-    
-    if (!skip) {
+    bool new_round = !val->pair->desync_started;
+    val->pair->desync_started = true;
+
+    if (new_round) {
         init_proto_info(buffer, *np, &info);
     }
-    if (!skip && LOG_ENABLED) {
+    if (new_round && !skip && !offset && LOG_ENABLED) {
         if (info.host_pos) {
             if (info.host[0]) {
                 LOG(LOG_S, "host: %s (%d)\n", info.host, info.host_pos);
@@ -1095,7 +1309,7 @@ ssize_t desync(struct poolhd *pool,
             LOG(LOG_S, "bytes: %s (%zd)\n", HEX_STR, *np);
         }
     }
-    if (!skip) {
+    if (new_round && !skip && !offset) {
         tamp(buffer, bfsize, np, &dp, &info);
         /* TLS record insertion shifts SNI and can split it across records. */
         memset(&info, 0, sizeof(info));
@@ -1116,29 +1330,67 @@ ssize_t desync(struct poolhd *pool,
         }
         curr_part++;
         
-        long pos = gen_offset(part.pos, part.flag, buffer, n, lp, &info);
-        pos += (long )part.s * (part.r - r);
-        
-        if (((skip && pos < skip) 
-                || curr_part < part_skip) && !(part.flag & OFFSET_START)) {
+        bool resume_fake = val->pair->fake_resume
+            && val->pair->fake_resume_part == curr_part;
+        long pos;
+        if (resume_fake) {
+            /* Do not recompute a clamped or random target after a short
+             * send.  The saved absolute target belongs to this buffer. */
+            pos = val->pair->fake_resume_pos;
+        }
+        else {
+            pos = gen_offset(part.pos, part.flag, buffer, n, lp, &info);
+            pos += (long )part.s * (part.r - r);
+        }
+
+        if (!resume_fake
+                && (((skip && pos < skip)
+                    || curr_part < part_skip) && !(part.flag & OFFSET_START))) {
             continue;
         }
-        if (offset && pos < offset) {
+        if (!resume_fake && offset && pos < offset) {
             continue;
         }
-        if (pos < 0 || pos < lp) {
+        if (pos < 0) {
+            LOG(LOG_E, "split cancel: pos=%ld-%ld, n=%zd\n", lp, pos, n);
+            break;
+        }
+        if (pos < lp) {
+            if (resume_fake) {
+                /* The saved fake target is already behind the consumed
+                 * offset.  Finish that part without sending it again. */
+                val->pair->fake_resume = 0;
+                val->pair->part_sent = curr_part;
+                continue;
+            }
             LOG(LOG_E, "split cancel: pos=%ld-%ld, n=%zd\n", lp, pos, n);
             break;
         }
         if (pos > n) {
             LOG(LOG_E, "pos reduced: %ld -> %ld\n", pos, n);
             pos = n;
+            if (resume_fake) {
+                val->pair->fake_resume_pos = pos;
+            }
         }
         ssize_t s = 0;
-        
-        if (curr_part == part_skip) {
-            s = pos - lp;
-        } else 
+
+        if (resume_fake) {
+            /* A previous fake attempt was short, failed with EAGAIN, or
+             * waited in the socket queue.  Never generate another fake for
+             * this part; the unsent bytes must be original on retransmission. */
+            if (pos > lp) {
+                s = send(sfd, buffer + lp, pos - lp, 0);
+            }
+        }
+        else if (curr_part == part_skip) {
+            if (pos > lp) {
+                /* Compatibility fallback for a part resumed after its
+                 * target was clamped before this state was recorded. */
+                s = send(sfd, buffer + lp, pos - lp, 0);
+            }
+        }
+        else
         {
         switch (part.m) {
             #ifdef FAKE_SUPPORT
@@ -1147,18 +1399,33 @@ ssize_t desync(struct poolhd *pool,
                 if (!pkt.data) {
                     return -1;
                 }
-                if (pos != lp) s = send_fake(val, 
-                    buffer + lp, pos - lp, &dp, pkt);
-                #ifndef __linux
-                free(pkt.data);
-                #endif
+                /* Do not send a real tail before restore_state(): the
+                 * spliced pages may still belong to the kernel.  Shorten this
+                 * fake part to the transformed record and let the normal
+                 * loop send the remaining original bytes after restoration. */
+                ssize_t fake_available = pkt.send_size - pkt.off;
+                if (fake_available <= 0) {
+                    pos = lp;
+                } else if (pos - lp > fake_available) {
+                    pos = lp + (long)fake_available;
+                }
+                if (pos != lp) {
+                    /* Save the clamped target before send_fake().  If the
+                     * send is short, the next callback uses original bytes
+                     * up to this exact target rather than a new fake. */
+                    val->pair->fake_resume = 1;
+                    val->pair->fake_resume_part = curr_part;
+                    val->pair->fake_resume_pos = pos;
+                    s = send_fake(val, buffer + lp, pos - lp, &dp, pkt);
+                }
+                release_tcp_fake(val, pkt);
                 break;
             #endif
             case DESYNC_OOB:
-                s = send_oob(sfd, 
+                s = send_oob(sfd,
                     buffer + lp, bfsize - lp, pos - lp, dp.oob_char);
                 break;
-                
+
             case DESYNC_DISORDER:
             case DESYNC_DISOOB:
                 if (!((part.r - r) % 2)
@@ -1167,18 +1434,18 @@ ssize_t desync(struct poolhd *pool,
                     break;
                 }
                 val->restore_ttl = 1;
-                
-                if (part.m == DESYNC_DISOOB) 
-                    s = send_oob(sfd, 
+
+                if (part.m == DESYNC_DISOOB)
+                    s = send_oob(sfd,
                         buffer + lp, bfsize - lp, pos - lp, dp.oob_char);
-                else 
+                else
                     s = send(sfd, buffer + lp, pos - lp, 0);
-                
+
                 if (s < 0) {
                     uniperror("send");
                 }
                 break;
-            
+
             case DESYNC_SPLIT:
             case DESYNC_NONE:
             default:
@@ -1187,45 +1454,101 @@ ssize_t desync(struct poolhd *pool,
         }
         LOG(LOG_S, "split: pos=%ld-%ld (%zd), m: %s\n", lp, pos, s, demode_str[part.m]);
         }
-        val->pair->part_sent = curr_part;
-
         if (s == ERR_WAIT) {
+            /* No part was consumed.  Keep part_sent at the previous part.
+             * For a fake, fake_resume also makes the retry use original
+             * bytes if the fake could not be queued. */
             set_timer(pool, val, params.await_int, TV_DELAY);
             *wait = true;
             return lp - offset;
         }
         if (s < 0) {
-            if (get_e() == EAGAIN) {
+            if (get_e() == EAGAIN || get_e() == EWOULDBLOCK) {
+                if (val->pair->fake_resume && val->pair->fake_resume_part == curr_part) {
+                    set_timer(pool, val, params.await_int, TV_DELAY);
+                    *wait = true;
+                }
                 return lp - offset;
             }
+            /* A terminal send error closes this connection.  Restore before
+             * del_event() returns its input buffers to the pool. */
+            (void)restore_state(val);
+            val->pair->fake_resume = 0;
             return -1;
         }
-        else if (s != (pos - lp)) {
+        bool short_send = s != (pos - lp);
+        if (short_send) {
+            /* The bytes accepted by send/splice are consumed, but the part
+             * itself is not complete.  Do not advance part_sent: the next
+             * call resumes at buffer+offset and sends the remaining prefix. */
+            bool fake_pending = val->pair->fake_resume
+                && val->pair->fake_resume_part == curr_part;
+            bool restore_pending = val->restore_fake || val->restore_ttl
+                || val->restore_md5;
+            if (restore_pending && sock_has_notsent(sfd)) {
+                set_timer(pool, val, params.await_int, TV_DELAY);
+                *wait = true;
+                return lp + s - offset;
+            }
+            if (restore_state(val) < 0) {
+                val->pair->fake_resume = 0;
+                return -1;
+            }
+            if (fake_pending || (s == 0 && pos > lp)) {
+                /* A zero-length splice or a saved fake resume must not spin
+                 * in a writable event loop. */
+                set_timer(pool, val, params.await_int, TV_DELAY);
+                *wait = true;
+            }
             LOG(LOG_E, "%zd != %ld\n", s, pos - lp);
             return lp + s - offset;
         }
-        
-        if (sock_has_notsent(sfd) 
-                || (params.wait_send 
+
+        /* Only a completely sent part may be skipped on the next callback. */
+        bool fake_part_done = val->pair->fake_resume
+            && val->pair->fake_resume_part == curr_part;
+        val->pair->part_sent = curr_part;
+        bool restore_pending = val->restore_fake || val->restore_ttl
+            || val->restore_md5;
+        if ((restore_pending && sock_has_notsent(sfd))
+                || (params.wait_send
                     && curr_part > part_skip)) {
             LOG(LOG_S, "sock_has_notsent\n");
             set_timer(pool, val, params.await_int, TV_DELAY);
             *wait = true;
             return pos - offset;
         }
-        restore_state(val);
-        
+        if (restore_state(val) < 0) {
+            val->pair->fake_resume = 0;
+            return -1;
+        }
+        if (fake_part_done) {
+            val->pair->fake_resume = 0;
+        }
         lp = pos;
+    }
+    if (val->pair->fake_resume) {
+        /* Never send the tail while an active fake part still owns socket
+         * options or a page reference. */
+        set_timer(pool, val, params.await_int, TV_DELAY);
+        *wait = true;
+        return lp - offset;
     }
     // send all/rest
     if (lp < n) {
         LOG((lp ? LOG_S : LOG_L), "send: pos=%ld-%zd\n", lp, n);
-        if (send(sfd, buffer + lp, n - lp, 0) < 0) {
-            if (get_e() == EAGAIN) {
+        ssize_t sent = send(sfd, buffer + lp, n - lp, 0);
+        if (sent < 0) {
+            if (get_e() == EAGAIN || get_e() == EWOULDBLOCK) {
                 return lp - offset;
             }
             uniperror("send");
             return -1;
+        }
+        /* A nonblocking TCP socket may accept only a prefix.  Report the
+         * actual consumed bytes so on_tunnel() retains the unsent tail. */
+        if (sent != n - lp) {
+            return lp + sent - offset;
         }
     }
     return n - offset;

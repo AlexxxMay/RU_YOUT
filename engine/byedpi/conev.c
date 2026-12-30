@@ -1,4 +1,5 @@
 #include "conev.h"
+#include "desync.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +85,10 @@ void del_event(struct poolhd *pool, struct eval *val)
     LOG(LOG_S, "close: fd=%d (pair=%d), recv: %zd, rounds: %d\n", 
         val->fd, val->pair ? val->pair->fd : -1, 
         val->recv_count, val->round_count);
+    /* restore_orig may point into val->buff or val->sq_buff.  Restore
+     * before returning either buffer to the pool, and before close(fd)
+     * drops the last socket reference to a spliced page. */
+    (void)restore_state(val);
     if (val->fd == -1) {
         return;
     }
@@ -100,12 +105,6 @@ void del_event(struct poolhd *pool, struct eval *val)
         buff_push(pool, val->sq_buff);
         val->sq_buff = 0;
     }
-    #ifndef _WIN32
-    if (val->restore_fake) {
-        munmap(val->restore_fake, val->restore_fake_len);
-        val->restore_fake = 0;
-    }
-    #endif
     if (val->host) {
         free(val->host);
         val->host = 0;

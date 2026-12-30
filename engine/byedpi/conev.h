@@ -102,10 +102,21 @@ struct eval {
     bool restore_ttl;
     bool restore_md5;
     char *restore_fake;
+    /* munmap требует базовый page-aligned адрес, а не pkt.data + pkt.off. */
+    char *restore_fake_base;
     size_t restore_fake_len;
     const char *restore_orig;
     size_t restore_orig_len;
     unsigned int part_sent;
+    /* Part/round state is accessed through val->pair in desync(). */
+    /* A fake part is attempted at most once.  If it was short or returned
+     * EAGAIN, its saved target is resumed with original send() bytes. */
+    bool fake_resume;
+    unsigned int fake_resume_part;
+    long fake_resume_pos;
+    /* Prevent tamp() from running twice when the first send returned EAGAIN
+     * before any byte was consumed. */
+    bool desync_started;
 };
 
 struct poolhd {

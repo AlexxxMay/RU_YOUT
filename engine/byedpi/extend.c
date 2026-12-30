@@ -213,6 +213,8 @@ static int reconnect(struct poolhd *pool, struct eval *val)
     }
     client->round_sent = 0;
     client->part_sent = 0;
+    client->fake_resume = 0;
+    client->desync_started = 0;
     client->round_count = 1;
     
     if (connect_hook(pool, client, &val->addr, &on_connect)) {
@@ -798,6 +800,8 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
         if (val->pair) {
             val->pair->round_sent = 0;
             val->pair->part_sent = 0;
+            val->pair->fake_resume = 0;
+            val->pair->desync_started = 0;
         }
     }
     if (val->flag == FLAG_CONN && !val->round_sent) {

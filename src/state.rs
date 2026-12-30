@@ -85,6 +85,9 @@ pub struct Inner {
     pub generation: u64,
     /// Выбор стратегии во время запуска ожидает завершения текущего сеанса.
     pub restart_pending: bool,
+    /// Предыдущий restart не удался; повторный выбор того же пресета
+    /// должен снова попытаться применить его к сохранённому сеансу.
+    pub restart_retry: bool,
 }
 
 /// Приёмник обновлений состояния (мост к WKWebView или пустой в тестах).
@@ -125,6 +128,7 @@ impl App {
                 dns: None,
                 generation: 0,
                 restart_pending: false,
+                restart_retry: false,
             }),
             ui,
             ready_started: AtomicBool::new(false),
@@ -234,6 +238,7 @@ impl App {
             inner.status = "Запуск движка…".to_string();
             inner.warning = None;
             inner.error = None;
+            inner.restart_retry = false;
         }
         self.push_state();
         let app = self.clone();
@@ -254,6 +259,7 @@ impl App {
             inner.error = Some(message);
             inner.root_active = false;
             inner.restart_pending = false;
+            inner.restart_retry = false;
         }
         self.push_state();
     }
@@ -670,6 +676,7 @@ impl App {
             inner.warning = None;
             inner.error = None;
             inner.restart_pending = false;
+            inner.restart_retry = false;
         }
         self.push_state();
     }
@@ -834,6 +841,7 @@ impl App {
             inner.warning = None;
             inner.error = None;
             inner.restart_pending = false;
+            inner.restart_retry = false;
         }
         self.push_state();
         let app = self.clone();
@@ -859,6 +867,7 @@ impl App {
             };
             inner.error = Some(message);
             inner.restart_pending = false;
+            inner.restart_retry = old_session;
             (inner.phase, inner.generation)
         };
         self.push_state();
@@ -867,16 +876,13 @@ impl App {
         }
     }
 
-    fn restart_worker(self: Arc<Self>) {
+    /// Останавливает текущий сеанс до запуска нового. ROOT_PID и пользовательский
+    /// child обрабатываются отдельно: disable script останавливает root-движок,
+    /// а UserEngine::stop ждёт и при необходимости добивает свой процесс.
+    fn stop_active_session(&self) -> Result<(), String> {
         // restore_network также останавливает root-движок, если флаги
         // сеанса уже были сброшены, но root_active ещё не очищен.
-        if let Err(error) = self.restore_network() {
-            self.restart_failed(format!(
-                "Не удалось остановить старый сеанс: {}. Повторите выбор стратегии.",
-                error
-            ));
-            return;
-        }
+        self.restore_network()?;
         self.stop_user_engine();
         self.stop_dns();
         {
@@ -887,8 +893,21 @@ impl App {
             inner.warning = None;
             inner.error = None;
             inner.generation += 1;
+            inner.restart_pending = false;
+            inner.restart_retry = false;
         }
         self.push_state();
+        Ok(())
+    }
+
+    fn restart_worker(self: Arc<Self>) {
+        if let Err(error) = self.stop_active_session() {
+            self.restart_failed(format!(
+                "Не удалось остановить старый сеанс: {}. Повторите выбор стратегии.",
+                error
+            ));
+            return;
+        }
         self.start();
     }
 
@@ -900,7 +919,9 @@ impl App {
                 self.lock().restart_pending = true;
                 self.set_status("Стратегия будет применена после запуска…");
             }
-            Phase::Off => {}
+            Phase::Off => {
+                self.lock().restart_retry = false;
+            }
         }
     }
 
@@ -927,7 +948,8 @@ impl App {
                 inner.settings.custom_args = new_custom;
                 inner.settings.save();
             }
-            changed
+            let retry = inner.restart_retry;
+            changed || retry
         };
         self.push_state();
         if changed {
@@ -940,7 +962,7 @@ impl App {
     /// выбор стратегии не должен сам себя переключать).
     pub fn edit_custom_args(self: &Arc<Self>, text: &str) {
         let text: String = text.chars().take(crate::settings::MAX_CUSTOM_ARGS).collect();
-        let changed = {
+        let restart = {
             let mut inner = self.lock();
             let old_strategy = inner.settings.strategy.clone();
             let old_custom = inner.settings.custom_args.clone();
@@ -956,10 +978,10 @@ impl App {
                 inner.settings.custom_args = text;
                 inner.settings.save();
             }
-            changed
+            changed || inner.restart_retry
         };
         self.push_state();
-        if changed {
+        if restart {
             self.request_strategy_restart();
         }
     }
@@ -1112,6 +1134,62 @@ mod tests {
         let preset = strategies::strategy("auto").args.to_string();
         app.edit_custom_args(&preset);
         assert_eq!(app.lock().settings.strategy, "auto", "та же строка — не правка");
+    }
+
+    #[test]
+    fn restart_retry_requires_a_saved_session() {
+        let app = test_app();
+        {
+            let mut inner = app.lock();
+            inner.phase = Phase::Starting;
+            inner.settings.session_active = false;
+            inner.root_active = false;
+            inner.engine = None;
+            inner.restart_retry = true;
+        }
+        app.restart_failed("test failure".into());
+        let inner = app.lock();
+        assert_eq!(inner.phase, Phase::Off);
+        assert!(!inner.restart_retry);
+    }
+
+    #[test]
+    fn same_strategy_and_same_args_can_queue_retry() {
+        let app = test_app();
+        {
+            let mut inner = app.lock();
+            inner.phase = Phase::Starting;
+            inner.restart_retry = true;
+            inner.settings.strategy = "soft".into();
+            inner.settings.custom_args = strategies::strategy("soft").args.to_string();
+        }
+        app.select_strategy("soft");
+        assert!(app.lock().restart_pending);
+
+        {
+            let mut inner = app.lock();
+            inner.restart_pending = false;
+            inner.restart_retry = true;
+            inner.settings.strategy = "custom".into();
+            inner.settings.custom_args = "--ttl 3".into();
+        }
+        app.edit_custom_args("--ttl 3");
+        assert!(app.lock().restart_pending);
+    }
+
+    #[test]
+    fn finish_stop_clears_restart_retry() {
+        let app = test_app();
+        {
+            let mut inner = app.lock();
+            inner.phase = Phase::On;
+            inner.root_active = false;
+            inner.engine = None;
+            inner.restart_retry = true;
+        }
+        app.finish_stop();
+        assert_eq!(app.lock().phase, Phase::Off);
+        assert!(!app.lock().restart_retry);
     }
 
     #[test]

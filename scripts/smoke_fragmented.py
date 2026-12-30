@@ -200,8 +200,11 @@ def run(engine, directory):
     log = directory / "engine.log"
     engine_args = [
         str(engine), "-i", f"socks://{LOOPBACK}", "-i", f"http://{LOOPBACK}",
-        "-p", str(proxy_port), "-X", "--proto=t,h", "--hosts", ":localhost",
-        "--split", "1+s", "--tlsrec", "1+s",
+        "-p", str(proxy_port), "-X", "-x", "2", "--proto=t,h",
+        # The first group must not capture localhost before the buffered SNI
+        # is available. The second group is the expected host-specific one.
+        "--hosts", ":other.invalid", "--split", "1+s", "-A", "n",
+        "--hosts", ":localhost", "--split", "1+s", "--tlsrec", "1+s",
     ]
     try:
         with log.open("wb") as output:
@@ -217,6 +220,10 @@ def run(engine, directory):
                 print("PASS: multi-record ClientHello with SNI across records")
                 plain_http_request(proxy_port, plain.server_port)
                 print("PASS: fragmented HTTP request")
+                log_text = log.read_text(errors="replace")
+                if "desync TCP: group=1" not in log_text:
+                    raise RuntimeError("buffered SNI selected the wrong host group")
+                print("PASS: host-specific group selected after buffered SNI")
             finally:
                 if child.poll() is None:
                     child.terminate()

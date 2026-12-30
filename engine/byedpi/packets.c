@@ -1,6 +1,8 @@
 #include "packets.h"
+#include "request.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -71,25 +73,32 @@ static char *strncasestr(const char *a, size_t as, const char *b, size_t bs)
 }
 
 
-static size_t find_tls_ext_offset(uint16_t type, 
-        const char *data, size_t size, size_t skip) 
+static size_t find_tls_ext_offset(uint16_t type,
+        const char *data, size_t size, size_t skip)
 {
-    if (size <= (skip + 2)) {
+    if (skip > size || size - skip < 2) {
         return 0;
     }
-    uint16_t ext_len = ANTOHS(data, skip);
-    skip += 2;
-    
-    if (ext_len < (size - skip)) {
-        size = ext_len + skip;
+    size_t ext_len = ANTOHS(data, skip);
+    size_t pos = skip + 2;
+    if (ext_len > size - pos) {
+        return 0;
     }
-    while ((skip + 4) < size) {
-        uint16_t epyt = ANTOHS(data, skip);
-        if (type == epyt) {
-            return skip;
+    size_t end = pos + ext_len;
+    while (pos < end) {
+        if (end - pos < 4) {
+            return 0;
         }
-        uint16_t len = ANTOHS(data, skip + 2);
-        skip += (len + 4);
+        uint16_t current_type = ANTOHS(data, pos);
+        size_t len = ANTOHS(data, pos + 2);
+        pos += 4;
+        if (len > end - pos) {
+            return 0;
+        }
+        if (type == current_type) {
+            return pos - 4;
+        }
+        pos += len;
     }
     return 0;
 }
@@ -100,14 +109,52 @@ static size_t find_ext_block(const char *data, size_t size)
     if (size < 44) {
         return 0;
     }
-    uint8_t sid_len = data[43];
-    if (size < (44lu + sid_len + 2)) {
+    size_t pos = 44;
+    size_t sid_len = (uint8_t)data[43];
+    if (sid_len > size - pos) {
         return 0;
     }
-    uint16_t cip_len = ANTOHS(data, 44 + sid_len);
+    pos += sid_len;
+    if (size - pos < 2) {
+        return 0;
+    }
+    size_t cipher_len = ANTOHS(data, pos);
+    pos += 2;
+    if (cipher_len > size - pos) {
+        return 0;
+    }
+    pos += cipher_len;
+    if (pos >= size) {
+        return 0;
+    }
+    size_t compression_len = (uint8_t)data[pos++];
+    if (compression_len > size - pos) {
+        return 0;
+    }
+    pos += compression_len;
+    if (size - pos < 2) {
+        return 0;
+    }
+    size_t extensions_len = ANTOHS(data, pos);
+    pos += 2;
+    if (extensions_len > size - pos) {
+        return 0;
+    }
+    return pos - 2;
+}
 
-    size_t skip = 44 + sid_len + 2 + cip_len + 2;
-    return skip > size ? 0 : skip;
+
+static int set_extensions_len(char *buffer, ssize_t n, size_t skip)
+{
+    if (n < 2 || skip > (size_t)n - 2) {
+        return -1;
+    }
+    size_t len = (size_t)n - skip - 2;
+    if (len > UINT16_MAX) {
+        return -1;
+    }
+    SHTONA(buffer, skip, len);
+    return 0;
 }
 
 
@@ -166,29 +213,33 @@ static int remove_ks_group(char *buffer,
         ssize_t n, size_t skip, uint16_t group)
 {
     ssize_t ks_offs = find_tls_ext_offset(0x0033, buffer, n, skip);
-    if (!ks_offs || ks_offs + 6 >= n) {
+    if (!ks_offs || ks_offs < 0 || ks_offs > n - 6) {
         return 0;
     }
     int ks_sz = ANTOHS(buffer, ks_offs + 2);
-    if (ks_offs + 4 + ks_sz > n) {
+    if (ks_sz < 2 || ks_sz > n - ks_offs - 4) {
         return 0;
     }
-    ssize_t g_offs = ks_offs + 4 + 2;
-    while (g_offs + 4 < ks_offs + 4 + ks_sz) {
+    ssize_t ks_end = ks_offs + 4 + ks_sz;
+    ssize_t g_offs = ks_offs + 6;
+    while (g_offs <= ks_end - 4) {
         uint16_t g_sz = ANTOHS(buffer, g_offs + 2);
-        if (ks_offs + 4 + g_sz > n) {
+        if (g_sz > (size_t)(ks_end - g_offs - 4)) {
             return 0;
         }
         uint16_t g_tp = ANTOHS(buffer, g_offs);
+        ssize_t g_end = g_offs + 4 + g_sz;
         if (g_tp == group) {
-            ssize_t g_end = g_offs + 4 + g_sz;
-            
-            memmove(buffer + g_offs, buffer + g_end, n - g_end);
-            SHTONA(buffer, ks_offs + 2, ks_sz - (4 + g_sz));
-            SHTONA(buffer, ks_offs + 4, ks_sz - (4 + g_sz) - 2);
-            return 4 + g_sz;
+            int removed = 4 + g_sz;
+            if (ks_sz - removed < 2) {
+                return 0;
+            }
+            memmove(buffer + g_offs, buffer + g_end, (size_t)(n - g_end));
+            SHTONA(buffer, ks_offs + 2, ks_sz - removed);
+            SHTONA(buffer, ks_offs + 4, ks_sz - removed - 2);
+            return removed;
         }
-        g_offs += 4 + g_sz;
+        g_offs = g_end;
     }
     return 0;
 }
@@ -198,98 +249,191 @@ static int remove_tls_ext(char *buffer,
         ssize_t n, size_t skip, uint16_t type)
 {
     ssize_t ext_offs = find_tls_ext_offset(type, buffer, n, skip);
-    if (!ext_offs) {
+    if (!ext_offs || ext_offs < 0 || ext_offs > n - 4) {
         return 0;
     }
     uint16_t ext_sz = ANTOHS(buffer, ext_offs + 2);
-    ssize_t ext_end = ext_offs + 4 + ext_sz;
-    if (ext_end > n) {
+    if (ext_sz > (size_t)(n - ext_offs - 4)) {
         return 0;
     }
+    ssize_t ext_end = ext_offs + 4 + ext_sz;
     memmove(buffer + ext_offs, buffer + ext_end, n - ext_end);
     return ext_sz + 4;
 }
 
 
-static int resize_ech_ext(char *buffer, 
-        ssize_t n, size_t skip, int inc)
+static int resize_ech_ext(char *buffer, ssize_t n, ssize_t capacity,
+        size_t skip, int inc)
 {
     ssize_t ech_offs = find_tls_ext_offset(0xfe0d, buffer, n, skip);
-    if (!ech_offs) {
+    if (!ech_offs || ech_offs < 0 || ech_offs > n - 4) {
         return 0;
     }
     uint16_t ech_sz = ANTOHS(buffer, ech_offs + 2);
-    ssize_t ech_end = ech_offs + 4 + ech_sz;
-    
-    if (ech_sz < 12 || ech_end > n) {
+    if (ech_sz < 12 || ech_sz > (size_t)(n - ech_offs - 4)) {
         return 0;
     }
-    uint16_t enc_sz = ANTOHS(buffer, ech_offs + 4 + 6);
+    ssize_t ech_end = ech_offs + 4 + ech_sz;
+    uint16_t enc_sz = ANTOHS(buffer, ech_offs + 10);
+    if ((size_t)enc_sz > (size_t)ech_sz - 10) {
+        return 0;
+    }
     ssize_t pay_offs = ech_offs + 4 + 8 + enc_sz;
-    uint16_t pay_sz = ech_sz - (8 + enc_sz + 2);
-    
-    if (pay_offs + 2 > n) {
+    int pay_sz = (int)ech_sz - (8 + (int)enc_sz + 2);
+    if (pay_offs < 0 || pay_offs > n - 2 || pay_sz < 0) {
+        return 0;
+    }
+    if (inc == INT_MIN) {
         return 0;
     }
     if (pay_sz < -inc) {
         inc = -pay_sz;
     }
+    if (ech_sz + inc < 0 || ech_sz + inc > UINT16_MAX
+            || pay_sz + inc < 0 || pay_sz + inc > UINT16_MAX) {
+        return 0;
+    }
+
+    ssize_t source_len = n - ech_end;
+    ssize_t destination = ech_end + inc;
+    if (source_len < 0 || destination < 0 || destination > capacity
+            || source_len > capacity - destination) {
+        return 0;
+    }
     SHTONA(buffer, ech_offs + 2, ech_sz + inc);
     SHTONA(buffer, pay_offs, pay_sz + inc);
-    
-    memmove(buffer + ech_end + inc, buffer + ech_end, n - (ech_end + inc));
+    memmove(buffer + destination, buffer + ech_end, (size_t)source_len);
     return inc;
 }
 
 
-static void resize_sni(char *buffer, ssize_t n,
+static int resize_sni(char *buffer, ssize_t n,
         ssize_t sni_offs, ssize_t sni_sz, ssize_t new_sz)
 {
+    if (sni_offs < 0 || sni_sz < 5 || new_sz < 0
+            || sni_offs > n - 9 || sni_sz > n - sni_offs - 4) {
+        return -1;
+    }
+    ssize_t sni_end = sni_offs + 4 + sni_sz;
+    ssize_t delta = new_sz - (sni_sz - 5);
+    ssize_t destination = sni_end + delta;
+    if (sni_end > n || delta > 0 || destination < 0
+            || new_sz > n - (sni_offs + 9)) {
+        return -1;
+    }
     SHTONA(buffer, sni_offs + 2, new_sz + 5);
     SHTONA(buffer, sni_offs + 4, new_sz + 3);
     SHTONA(buffer, sni_offs + 7, new_sz);
-    
-    ssize_t sni_end = sni_offs + 4 + sni_sz;
-    memmove(buffer + sni_end + new_sz - (sni_sz - 5), buffer + sni_end, n - sni_end);
+
+    memmove(buffer + destination, buffer + sni_end, (size_t)(n - sni_end));
+    return 0;
 }
 
 
-int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
+static int tls_sni_change_supported(const char *host, const char *buffer,
+        ssize_t n, ssize_t nn)
 {
-    int avail = merge_tls_records(buffer, n);
-    avail += (nn - n);
-    
-    uint16_t r_sz = ANTOHS(buffer, 3);
-    r_sz += avail;
-    
-    size_t skip = find_ext_block(buffer, n);
-    if (!skip) {
+    if (!host || !buffer || n < 5 || nn < 5 || nn > n) {
+        return 0;
+    }
+    size_t record_len = ANTOHS(buffer, 3);
+    if (record_len < 4 || record_len != (size_t)n - 5
+            || (uint8_t)buffer[0] != 0x16 || (uint8_t)buffer[1] != 3
+            || (uint8_t)buffer[5] != 1) {
+        return 0;
+    }
+    size_t handshake_len = 4 + ((size_t)(uint8_t)buffer[6] << 16
+        | (size_t)(uint8_t)buffer[7] << 8 | (uint8_t)buffer[8]);
+    if (handshake_len != record_len
+            || tls_client_hello_status(buffer, (size_t)n) != 1) {
+        return 0;
+    }
+    char parsed[256];
+    int old_len = tls_client_hello_host(buffer, (size_t)n,
+        parsed, sizeof(parsed), 0, 0, 0);
+    size_t host_len = strlen(host);
+    if (old_len <= 0 || host_len == 0 || host_len > UINT16_MAX
+            || host_len > (size_t)old_len) {
+        /* The old modifier has no capacity argument. Never let it grow the
+         * allocation; callers can retain the original fake packet instead. */
+        return 0;
+    }
+    return 1;
+}
+
+
+static int change_tls_sni_inplace(const char *host, char *buffer,
+        ssize_t n, ssize_t nn)
+{
+    if (!tls_sni_change_supported(host, buffer, n, nn)) {
         return -1;
     }
-    ssize_t sni_offs = find_tls_ext_offset(0x00, buffer, n, skip);
-    if (!sni_offs) {
+    const ssize_t capacity = n;
+    ssize_t current_n = n;
+    int merged = merge_tls_records(buffer, current_n);
+    if (merged < 0 || merged > current_n) {
         return -1;
     }
-    uint16_t new_sz = strlen(host);
+    current_n -= merged;
+    int avail = merged + (int)(nn - n);
+
+    ssize_t new_record_len = (ssize_t)ANTOHS(buffer, 3) + avail;
+    if (new_record_len < 4 || new_record_len > UINT16_MAX
+            || new_record_len + 5 > capacity) {
+        return -1;
+    }
+    uint16_t r_sz = (uint16_t)new_record_len;
+
+    size_t skip = find_ext_block(buffer, current_n);
+    if (!skip || skip > (size_t)current_n - 2
+            || (size_t)ANTOHS(buffer, skip) != (size_t)current_n - skip - 2) {
+        return -1;
+    }
+    ssize_t sni_offs = find_tls_ext_offset(0x00, buffer, current_n, skip);
+    if (!sni_offs || sni_offs < 0 || sni_offs > current_n - 4) {
+        return -1;
+    }
+    uint16_t new_sz = (uint16_t)strlen(host);
     uint16_t sni_sz = ANTOHS(buffer, sni_offs + 2);
-    
-    if (sni_offs + 4 + sni_sz > n) {
+
+    if (sni_sz < 5 || sni_sz > (size_t)(current_n - sni_offs - 4)) {
         return -1;
     }
-    int diff = (int )new_sz - (sni_sz - 5);
+    int diff = (int)new_sz - (sni_sz - 5);
     avail -= diff;
-    
+
     if (diff < 0 && avail > 0) {
-        resize_sni(buffer, n, sni_offs, sni_sz, new_sz);
+        if (resize_sni(buffer, current_n, sni_offs, sni_sz, new_sz) < 0) {
+            return -1;
+        }
+        current_n += diff;
+        if (set_extensions_len(buffer, current_n, skip) < 0) {
+            return -1;
+        }
         diff = 0;
     }
     if (avail) {
-        avail -= resize_ech_ext(buffer, n, skip, avail);
+        int resized = resize_ech_ext(buffer, current_n, capacity, skip, avail);
+        if (resized) {
+            avail -= resized;
+            current_n += resized;
+            if (set_extensions_len(buffer, current_n, skip) < 0) {
+                return -1;
+            }
+        }
     }
     if (avail < -50) {
-        avail += remove_ks_group(buffer, n, skip, 0x11ec);
+        int removed = remove_ks_group(buffer, current_n, skip, 0x11ec);
+        if (removed < 0 || removed > current_n) {
+            return -1;
+        }
+        avail += removed;
+        current_n -= removed;
+        if (set_extensions_len(buffer, current_n, skip) < 0) {
+            return -1;
+        }
     }
-    static const uint16_t exts[] = { 
+    static const uint16_t exts[] = {
         0x0015, // padding
         0x0031, // post_handshake_auth
         0x0010, // ALPN
@@ -305,28 +449,97 @@ int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
         if (!*e) {
             return -1;
         }
-        avail += remove_tls_ext(buffer, n, skip, *e);
+        int removed = remove_tls_ext(buffer, current_n, skip, *e);
+        if (removed < 0 || removed > current_n) {
+            return -1;
+        }
+        avail += removed;
+        current_n -= removed;
+        if (set_extensions_len(buffer, current_n, skip) < 0) {
+            return -1;
+        }
     }
-    if (!(sni_offs = find_tls_ext_offset(0x00, buffer, n, skip))) {
+    if (!(sni_offs = find_tls_ext_offset(0x00, buffer, current_n, skip))
+            || sni_offs < 0 || sni_offs > current_n - 4) {
+        return -1;
+    }
+    uint16_t current_sni_sz = ANTOHS(buffer, sni_offs + 2);
+    if (current_sni_sz < 5
+            || current_sni_sz > (size_t)(current_n - sni_offs - 4)) {
         return -1;
     }
     if (diff) {
-        resize_sni(buffer, n, sni_offs, sni_sz, new_sz);
+        if (resize_sni(buffer, current_n, sni_offs, sni_sz, new_sz) < 0) {
+            return -1;
+        }
+        current_n += diff;
+        if (set_extensions_len(buffer, current_n, skip) < 0) {
+            return -1;
+        }
+    }
+    if (current_n < 9 || sni_offs < 0 || sni_offs > current_n - 9
+            || new_sz > (size_t)(current_n - (sni_offs + 9))) {
+        return -1;
     }
     copy_name(buffer + sni_offs + 9, host, new_sz);
-    
+
     if (avail > 0) {
-        avail -= resize_ech_ext(buffer, n, skip, avail);
+        int resized = resize_ech_ext(buffer, current_n, capacity, skip, avail);
+        if (resized) {
+            avail -= resized;
+            current_n += resized;
+            if (set_extensions_len(buffer, current_n, skip) < 0) {
+                return -1;
+            }
+        }
     }
+    if (avail < 0 || (avail > 0 && avail < 4)) {
+        return -1;
+    }
+    ssize_t final_size = 5 + (ssize_t)r_sz;
+    ssize_t padding_off = final_size - avail;
     if (avail >= 4) {
-        SHTONA(buffer, 5 + r_sz - avail, 0x0015);
-        SHTONA(buffer, 5 + r_sz - avail + 2, avail - 4);
-        memset(buffer + 5 + r_sz - avail + 4, 0, avail - 4);
+        if (padding_off != current_n || padding_off < 0
+                || avail > capacity - padding_off) {
+            return -1;
+        }
+        SHTONA(buffer, padding_off, 0x0015);
+        SHTONA(buffer, padding_off + 2, avail - 4);
+        memset(buffer + padding_off + 4, 0, (size_t)(avail - 4));
+        current_n += avail;
+    }
+    if (current_n != final_size || final_size > capacity
+            || skip > (size_t)final_size - 2
+            || final_size - (ssize_t)skip - 2 > UINT16_MAX) {
+        return -1;
     }
     SHTONA(buffer, 3, r_sz);
     SHTONA(buffer, 7, r_sz - 4);
-    SHTONA(buffer, skip, 5 + r_sz - skip - 2);
+    SHTONA(buffer, skip, final_size - (ssize_t)skip - 2);
     return 0;
+}
+
+
+int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
+{
+    if (!host || !buffer || n <= 0) {
+        return -1;
+    }
+    /* The legacy modifier can remove and move extensions.  Work on an
+     * exact-sized temporary allocation so a malformed extension can never
+     * turn a failed request into an out-of-bounds write, and commit only a
+     * completely successful transformation. */
+    char *work = malloc((size_t)n);
+    if (!work) {
+        return -1;
+    }
+    memcpy(work, buffer, (size_t)n);
+    int result = change_tls_sni_inplace(host, work, n, nn);
+    if (result == 0) {
+        memcpy(buffer, work, (size_t)n);
+    }
+    free(work);
+    return result;
 }
 
 
