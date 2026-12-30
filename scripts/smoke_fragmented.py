@@ -238,6 +238,33 @@ def run(engine, directory):
                     except subprocess.TimeoutExpired:
                         child.kill()
                         child.wait(timeout=3)
+
+        # A tlsrec offset beyond the first record must be a safe no-op, not
+        # a five-byte length increase on an already fragmented ClientHello.
+        guard_args = [
+            str(engine), "-i", f"socks://{LOOPBACK}", "-i", f"http://{LOOPBACK}",
+            "-p", str(proxy_port), "-X", "-x", "1", "--proto=t,h",
+            "--tlsrec", "200",
+        ]
+        with log.open("ab", buffering=0) as output:
+            child = subprocess.Popen(
+                guard_args, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT,
+            )
+            try:
+                wait_until_ready(child, proxy_port)
+                tls_request(proxy_port, https.server_port, cert, True)
+                if "tlsrec error: pos=200" not in log.read_text(errors="replace"):
+                    raise RuntimeError("out-of-record tlsrec was not rejected")
+                print("PASS: out-of-record tlsrec preserves the TLS stream")
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=3)
     except Exception:
         if log.exists():
             print(log.read_text(errors="replace"), flush=True)

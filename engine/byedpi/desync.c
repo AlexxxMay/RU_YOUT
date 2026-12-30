@@ -1327,8 +1327,11 @@ static void tamp(char *buffer, size_t bfsize, ssize_t *n,
                 LOG(LOG_E, "tlsrec cancel: %ld < %ld\n", pos, lp);
                 break;
             }
-            if (!part_tls(buffer + lp, 
-                    bfsize - lp, *n - lp, pos - lp)) {
+            /* Only an actual five-byte insertion may advance the packet
+             * length.  A rejected offset is a no-op, not a successful
+             * transformation (important for an already fragmented CH). */
+            if (part_tls(buffer + lp,
+                    bfsize - lp, *n - lp, pos - lp) != 5) {
                 LOG(LOG_E, "tlsrec error: pos=%ld, n=%zd\n", pos, *n);
                 break;
             }

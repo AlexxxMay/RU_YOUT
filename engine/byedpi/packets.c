@@ -827,13 +827,16 @@ int mod_http(char *buffer, size_t bsize, int m)
 
 int part_tls(char *buffer, size_t bsize, ssize_t n, long pos)
 {
-    if ((n < 3) || (bsize - n < 5) || 
-            (pos < 0) || (pos + 5 > n)) {
+    if ((n < 5) || ((size_t)n > bsize) || (bsize - (size_t)n < 5) ||
+            (pos < 0) || (pos > n - 5)) {
         return 0;
     }
     uint16_t r_sz = ANTOHS(buffer, 3);
-    if (r_sz < pos) {
-        return n;
+    /* The offset must belong to the first record.  In particular, do not
+     * report a successful no-op for an already fragmented ClientHello: the
+     * caller grows the packet only when it receives exactly five bytes. */
+    if ((size_t)r_sz < (size_t)pos) {
+        return 0;
     }
     memmove(buffer + 5 + pos + 5, buffer + 5 + pos, n - (5 + pos));
     memcpy(buffer + 5 + pos, buffer, 3);

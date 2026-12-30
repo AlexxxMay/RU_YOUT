@@ -29,7 +29,15 @@ pub fn run(proxy_port: u16, strategy_title: &str) -> String {
 
     // Читаем оба лога: newest_log_path() Alone мог выбрать старый root-лог.
     lines.push(format!("1. Движок обхода (лог): {}", engine_log_summary()));
-    lines.push(format!("1a. Процессы движка: {}", engine_processes()));
+    let processes = engine_processes();
+    lines.push(format!("1a. Процессы движка: {}", processes));
+    if processes.matches("pid=").count() > 1 {
+        lines.push(
+            "ВНИМАНИЕ: найдено несколько процессов byedpi/ciadpi. Проверьте, не остался ли \
+            старый root-движок; по одному порту нельзя определить, какой процесс обрабатывает запрос."
+                .to_string(),
+        );
+    }
 
     let resolver = resolver_file_check();
     lines.push(format!("2. Файл /etc/resolver/youtube.com: {}", resolver.1));
@@ -717,6 +725,20 @@ fn curl_error(code: i32) -> String {
 fn curl_error_with_trace(code: i32, trace: &str, via_proxy: bool) -> String {
     let lower = trace.to_lowercase();
     let tls_started = lower.contains("tls") || lower.contains("ssl") || lower.contains("alpn");
+    let tcp_connected = lower.contains("connected to") || lower.contains("connect to");
+    let certificate_error = lower.contains("ssl certificate")
+        || lower.contains("certificate verify failed")
+        || lower.contains("certificate problem")
+        || lower.contains("hostname mismatch")
+        || lower.contains("unable to get local issuer")
+        || lower.contains("self-signed certificate")
+        || lower.contains("certificate has expired");
+    if certificate_error {
+        return "TLS-сертификат не прошёл проверку (доверие или имя хоста). \
+            Смотрите subject/SAN и строку certificate в curl trace: это отдельный сбой TLS, \
+            а не результат проверки TCP или DNS."
+            .to_string();
+    }
     match code {
         7 if via_proxy => "локальный прокси отклонил соединение".to_string(),
         28 if via_proxy && !tls_started
@@ -725,6 +747,9 @@ fn curl_error_with_trace(code: i32, trace: &str, via_proxy: bool) -> String {
             "таймаут при CONNECT к локальному прокси (до TLS)".to_string()
         }
         28 if tls_started => "таймаут во время TLS handshake".to_string(),
+        28 if tcp_connected => {
+            "таймаут после TCP-подключения, до завершения TLS handshake".to_string()
+        }
         28 => "таймаут".to_string(),
         35 | 51 | 60 | 77 | 82 | 91 => {
             if tls_started {
@@ -780,12 +805,20 @@ fn add_ip_matrix_verdict(
         }
         if !probes.is_empty() {
             return format!(
-                "Все проверенные прямые HTTPS-адреса {} не прошли. Это указывает на прямую сеть/TLS или DNS, а не только на RU_YOUT proxy; смотрите точные curl trace.\n{}",
+                "Все проверенные прямые HTTPS-адреса {} не прошли. Это не доказывает, что виноват только RU_YOUT proxy: сбой может быть на прямом TLS-пути, в DNS или на middlebox; смотрите точные curl trace.\n{}",
                 name, base
             );
         }
     }
     base
+}
+
+fn is_tls_failure_detail(detail: &str) -> bool {
+    let lower = detail.to_lowercase();
+    lower.contains("tls")
+        || lower.contains("таймаут")
+        || lower.contains("соединение сброшено")
+        || lower.contains("curl error")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -807,18 +840,27 @@ fn verdict(
     if tls_heads.iter().any(|head| head.starts_with("1503")) {
         return "Движок видит TLS alert (первые байты 15 03 ...). Сверьте direct IP-матрицу: если она тоже падает, проблема не только в прокси; если direct работает, проверяйте изменённый ClientHello и авто-reconnect.".to_string();
     }
+    if via_proxy.1.contains("сертификат")
+        || video_via_proxy.1.contains("сертификат")
+        || direct.1.contains("сертификат")
+    {
+        return "В отчёте обнаружена ошибка проверки TLS-сертификата. Смотрите subject/SAN \
+и строку certificate в curl trace (пункты 6–7): возможно, middlebox или upstream возвращает \
+другой сертификат. Это нужно проверять отдельно от TCP/DNS и не делать вывод только по alert."
+            .to_string();
+    }
     if via_proxy.0 && !video_via_proxy.0 {
         return format!(
             "Сайт YouTube через прокси доступен, но видеохост googlevideo.com не прошёл проверку: {}. \
-Это отделяет проблему видео от загрузки сайта/thumbnails. Проверьте fragmented ClientHello, \
-IPv4-only и QUIC; отправьте пункт 6a и хвост лога.",
+Это отделяет проблему видео от загрузки сайта/thumbnails. Сравните прямой TLS и TLS через прокси, \
+проверьте изменённый ClientHello и IPv4-only; отправьте пункт 6a, trace и хвост лога.",
             video_via_proxy.1
         );
     }
     if via_proxy.0 {
         return "Проверочный запрос YouTube через прокси RU_YOUT вернул HTTP 204, а видеохост \
-googlevideo.com также ответил. Если видео всё равно не грузятся, проверьте QUIC и range-запросы \
-в браузере."
+googlevideo.com также ответил. Если видео всё равно не грузятся, проверьте range-запросы и \
+отдельный TLS-трафик видеохоста; этот отчёт не доказывает причину сбоя."
             .to_string();
     }
     if log_tail.contains("proxy: bind TCP listener: Address already in use") {
@@ -862,6 +904,19 @@ YouTube. Проверьте настройки /etc/resolver и запуск DNS
         return "Контрольный сайт доступен напрямую, но не через прокси (пункты 8–9). \
 По этой проверке нельзя считать сбой специфичным для YouTube."
             .to_string();
+    }
+    if !direct.0 && tcp.0 && control.0 && is_tls_failure_detail(&direct.1) {
+        let proxy_note = if via_proxy.0 {
+            "Через прокси проверочный запрос YouTube прошёл."
+        } else {
+            "Через прокси проверочный запрос YouTube также не прошёл."
+        };
+        return format!(
+            "Прямой TCP к YouTube установлен, но прямой HTTPS падает на TLS-этапе: {}. \
+{} Сравнение прямого и проксированного путей по пунктам 6–7 нужно для локализации сбоя; \
+этот результат сам по себе не доказывает дефект движка RU_YOUT.",
+            direct.1, proxy_note
+        );
     }
     if !tcp.0 {
         return "Прямое TCP-соединение с проверенным адресом YouTube не установлено. \
@@ -916,6 +971,34 @@ mod tests {
         );
         assert!(report.contains("googlevideo.com"));
         assert!(report.contains("fragmented ClientHello"));
+    }
+
+    #[test]
+    fn certificate_failure_is_called_out_separately() {
+        let detail = curl_error_with_trace(
+            60,
+            "* SSL certificate verify result: unable to get local issuer certificate\n* subject: CN=www.google.com\n",
+            true,
+        );
+        assert!(detail.contains("сертификат"));
+        assert!(detail.contains("subject/SAN"));
+    }
+
+    #[test]
+    fn direct_tcp_success_does_not_hide_tls_failure() {
+        let report = verdict(
+            (true, String::new()),
+            (true, String::new()),
+            String::new(),
+            (true, String::new(), false),
+            (false, "таймаут во время TLS handshake".to_string()),
+            (false, "таймаут во время TLS handshake".to_string()),
+            (false, "таймаут во время TLS handshake".to_string()),
+            (true, "HTTP 200".to_string()),
+            (true, "HTTP 200".to_string()),
+        );
+        assert!(report.contains("TLS-этапе"));
+        assert!(report.contains("не доказывает дефект движка"));
     }
 
     #[test]

@@ -221,6 +221,22 @@ static int test_client_hello(void)
     return 0;
 }
 
+static int test_tls_record_insert_guard(void)
+{
+    struct bytes stream = { { 0 }, 0 };
+    unsigned char payload[10] = { 0 };
+    make_record(&stream, payload, sizeof(payload), 1);
+    make_record(&stream, payload, sizeof(payload), 3);
+    struct bytes original = stream;
+
+    /* The requested offset is beyond the first record but inside the
+     * buffered stream.  It must be rejected without growing the packet. */
+    CHECK(part_tls((char *)stream.data, sizeof(stream.data),
+        (ssize_t)stream.len, 20) == 0);
+    CHECK(memcmp(stream.data, original.data, stream.len) == 0);
+    return 0;
+}
+
 static int check_http(const char *request, const char *expected, uint16_t port)
 {
     char *host = 0;
@@ -351,8 +367,8 @@ static int test_tls_modification_ech_resize(void)
 
 int main(void)
 {
-    if (test_client_hello() || test_http() || test_tls_modification_guards()
-            || test_tls_modification_ech_resize()) {
+    if (test_client_hello() || test_tls_record_insert_guard() || test_http()
+            || test_tls_modification_guards() || test_tls_modification_ech_resize()) {
         return 1;
     }
     puts("request parser tests: OK");
