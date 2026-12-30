@@ -12,6 +12,7 @@
 #include "extend.h"
 #include "error.h"
 #include "packets.h"
+#include "request.h"
 
 #ifdef _WIN32
     #include <winsock2.h>
@@ -668,9 +669,10 @@ static int http_get_addr(
 static int tls_get_addr(
         const char *buff, size_t n, union sockaddr_u *dst)
 {
-    char *host = 0;
-    int host_len = parse_tls(buff, n, &host);
-    
+    char host[256];
+    int host_len = tls_client_hello_host(buff, n,
+        host, sizeof(host), 0, 0, 0);
+
     if (host_len < 3 || host_len > 255) {
         return -1;
     }

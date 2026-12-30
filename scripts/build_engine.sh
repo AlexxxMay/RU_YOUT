@@ -7,7 +7,7 @@ SRC="engine/byedpi"
 OUT_DIR="build/engine"
 mkdir -p "$OUT_DIR"
 
-SOURCES="packets.c main.c conev.c proxy.c desync.c mpool.c extend.c"
+SOURCES="packets.c request.c main.c conev.c proxy.c desync.c mpool.c extend.c"
 COMMON_FLAGS="-std=c99 -O2 -Wall -Wno-unused -Wextra -Wno-unused-parameter -pedantic -D_DEFAULT_SOURCE"
 
 build_arch() {

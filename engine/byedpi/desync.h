@@ -28,6 +28,9 @@ int post_desync(int sfd, struct desync_params *dp);
 struct proto_info {
     char init, type;
     int host_len, host_pos;
+    int host_end_pos, host_mid_pos;
+    /* Parsed host, not necessarily contiguous in a multi-record TLS stream. */
+    char host[256];
 };
 
 static long gen_offset(long pos, int flag,

@@ -22,6 +22,7 @@
 
 #include "desync.h"
 #include "packets.h"
+#include "request.h"
 
 
 static int set_timeout(int fd, unsigned int s)
@@ -212,6 +213,7 @@ static int reconnect(struct poolhd *pool, struct eval *val)
     }
     client->round_sent = 0;
     client->part_sent = 0;
+    client->round_count = 1;
     
     if (connect_hook(pool, client, &val->addr, &on_connect)) {
         return -1;
@@ -225,16 +227,19 @@ static int reconnect(struct poolhd *pool, struct eval *val)
 static bool check_host(
         struct mphdr *hosts, const char *buffer, ssize_t n)
 {
-    char *host = 0;
-    int len;
-    if (!(len = parse_tls(buffer, n, &host))) {
-        len = parse_http(buffer, n, &host, 0);
+    char host[256];
+    int len = tls_client_hello_host(buffer, (size_t)n,
+        host, sizeof(host), 0, 0, 0);
+    const char *name = host;
+    if (!len) {
+        char *http_host = 0;
+        len = parse_http(buffer, n, &http_host, 0);
+        name = http_host;
     }
-    assert(len == 0 || host != 0);
-    if (len <= 0) {
+    if (len <= 0 || !name) {
         return 0;
     }
-    struct elem *v = mem_get(hosts, host, len);
+    struct elem *v = mem_get(hosts, name, len);
     return v && v->len <= len;
 }
 
@@ -436,7 +441,7 @@ static int on_response(struct poolhd *pool, struct eval *val,
     struct desync_params *dp = params.dp;
     
     char *req = val->pair->sq_buff->data;
-    ssize_t qn = val->pair->sq_buff->size;
+    ssize_t qn = val->pair->sq_buff->lock;
     
     val->pair->dp_mask |= val->pair->dp->bit;
     
@@ -522,12 +527,17 @@ static void save_hostname(struct eval *client, const char *buffer, ssize_t n)
     if (client->host) {
         return;
     }
-    char *host = 0;
-    int len = parse_tls(buffer, n, &host);
+    char tls_host[256];
+    int len = tls_client_hello_host(buffer, (size_t)n,
+        tls_host, sizeof(tls_host), 0, 0, 0);
+    const char *host = tls_host;
     if (!len) {
-        if (!(len = parse_http(buffer, n, &host, 0))) {
-            return;
-        }
+        char *http_host = 0;
+        len = parse_http(buffer, n, &http_host, 0);
+        host = http_host;
+    }
+    if (len <= 0 || !host) {
+        return;
     }
     if (!(client->host = malloc(len))) {
         return;
@@ -564,14 +574,54 @@ static struct desync_params *find_dp(struct eval *client,
 }
 
 
+static bool request_reasm_needed(void)
+{
+    for (struct desync_params *dp = params.dp; dp; dp = dp->next) {
+        if (dp->hosts || dp->proto || dp->parts_n || dp->tlsrec_n
+                || dp->fake_data.data || dp->fake_sni_count
+                || dp->fake_mod || dp->mod_http || dp->tlsminor_set) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
 static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
 {
-    if (!(val->buff = buff_pop(pool, params.bfsize))) {
+    if (!val->buff && !(val->buff = buff_pop(pool, params.bfsize))) {
         return -1;
     }
-    val->buff->lock = tcp_recv_hook(pool, val, val->buff);
-    if (val->buff->lock <= 0) {
+    struct buffer *incoming = buff_pop(pool, params.bfsize);
+    if (!incoming) {
         return -1;
+    }
+    ssize_t n = tcp_recv_hook(pool, val, incoming);
+    if (n < 0) {
+        buff_push(pool, incoming);
+        return -1;
+    }
+    if (n == 0) {
+        buff_push(pool, incoming);
+        return 0;
+    }
+
+    size_t old_lock = (size_t)val->buff->lock;
+    if ((size_t)n > (size_t)-1 - old_lock
+            || buff_reserve(pool, &val->buff, old_lock + (size_t)n) < 0) {
+        buff_push(pool, incoming);
+        return -1;
+    }
+    memcpy(val->buff->data + old_lock, incoming->data, (size_t)n);
+    val->buff->lock = (ssize_t)(old_lock + (size_t)n);
+    /* Several recv() calls still belong to the first request round. */
+    val->round_count = 1;
+    buff_push(pool, incoming);
+
+    int status = client_request_status(val->buff->data,
+        (size_t)val->buff->lock);
+    if (status == REQUEST_WAIT && val->buff->lock < 128 * 1024) {
+        return 0;
     }
     return connect_hook(pool, val, &val->addr, &on_connect);
 }
@@ -580,6 +630,22 @@ static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
 int connect_hook(struct poolhd *pool, struct eval *val, 
         const union sockaddr_u *dst, evcb_t next)
 {
+    bool local_request = val->flag != FLAG_CONN
+        && (params.mode & (MODE_SOCKS | MODE_HTTP | MODE_RAWTLS));
+    /* A host/proto group cannot be selected until the first request has
+     * been accumulated. Do this before find_dp(), which otherwise sees no
+     * buffer and can cache the wrong group. */
+    if (!val->buff && local_request
+            && (params.delay_conn || request_reasm_needed())) {
+        if (resp_error(val->fd, 0, val->flag) < 0) {
+            uniperror("send");
+            return -1;
+        }
+        val->cb = &recv_and_connect;
+        val->addr = *dst;
+        return 0;
+    }
+
     if (!val->dp) {
         struct elem_i *e = cache_get(dst);
         if (e) {
@@ -594,16 +660,7 @@ int connect_hook(struct poolhd *pool, struct eval *val,
         return -1;
     }
     val->dp = dp;
-    
-    if ((dp->hosts || dp->proto) && !val->buff && params.delay_conn) {
-        if (resp_error(val->fd, 0, val->flag) < 0) {
-            uniperror("send");
-            return -1;
-        }
-        val->cb = &recv_and_connect;
-        val->addr = *dst;
-        return 0;
-    }
+
     if (dp->rst) {
         LOG(LOG_S, "drop connection (addr=%s)\n", straddr(*dst).s);
         return -1;
@@ -779,14 +836,13 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
                 return -1;
             }
         }
-        val->sq_buff->lock += n;
-        
-        if ((size_t )val->sq_buff->lock >= val->sq_buff->size) {
-            free_first_req(pool, val);
+        size_t old_lock = (size_t)val->sq_buff->lock;
+        if ((size_t)n > (size_t)-1 - old_lock
+                || buff_reserve(pool, &val->sq_buff, old_lock + (size_t)n) < 0) {
+            return -1;
         }
-        else {
-            memcpy(val->sq_buff->data + val->sq_buff->lock - n, buff->data, n);
-        }
+        memcpy(val->sq_buff->data + old_lock, buff->data, (size_t)n);
+        val->sq_buff->lock = (ssize_t)(old_lock + (size_t)n);
     }
     return n;
 }

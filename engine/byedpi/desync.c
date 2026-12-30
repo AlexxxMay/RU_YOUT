@@ -27,6 +27,7 @@
 #endif
 
 #include "packets.h"
+#include "request.h"
 #include "error.h"
 
 #define DEFAULT_TTL 8
@@ -931,15 +932,31 @@ static void init_proto_info(
         const char *buffer, size_t n, struct proto_info *info)
 {
     if (!info->init) {
-        char *host = 0;
-        
-        if ((info->host_len = parse_tls(buffer, n, &host))) {
+        char host[256];
+        size_t host_pos = 0, host_end = 0, host_mid = 0;
+        info->host_len = tls_client_hello_host(buffer, n,
+            host, sizeof(host), &host_pos, &host_end, &host_mid);
+        if (info->host_len) {
             info->type = IS_HTTPS;
+            info->host_pos = (int)host_pos;
+            info->host_end_pos = (int)host_end;
+            info->host_mid_pos = (int)host_mid;
+            memcpy(info->host, host, (size_t)info->host_len + 1);
         }
-        else if ((info->host_len = parse_http(buffer, n, &host, 0))) {
-            info->type = IS_HTTP;
+        else {
+            char *http_host = 0;
+            info->host_len = parse_http(buffer, n, &http_host, 0);
+            if (info->host_len) {
+                info->type = IS_HTTP;
+                info->host_pos = (int)(http_host - buffer);
+                info->host_end_pos = info->host_pos + info->host_len;
+                info->host_mid_pos = info->host_pos + info->host_len / 2;
+                if (info->host_len < (int)sizeof(info->host)) {
+                    memcpy(info->host, http_host, (size_t)info->host_len);
+                    info->host[info->host_len] = '\0';
+                }
+            }
         }
-        info->host_pos = host ? host - buffer : 0;
         info->init = 1;
     }
 }
@@ -955,14 +972,37 @@ static long gen_offset(long pos, int flag,
                 || ((flag & OFFSET_SNI) && info->type != IS_HTTPS)) {
             return -1;
         }
+
+        int split = info->host_end_pos != info->host_pos + info->host_len;
+        if (info->host_len <= 0) {
+            return -1;
+        }
+
+        if (info->type == IS_HTTPS && split) {
+            /* SNI can cross TLS record headers. Translate the host-relative
+             * offset through the handshake map instead of adding it to the
+             * first host byte. */
+            long relative = pos;
+            if (flag & OFFSET_END)
+                relative += info->host_len;
+            else if (flag & OFFSET_MID)
+                relative += info->host_len / 2;
+            else if (flag & OFFSET_RAND)
+                relative += rand() % info->host_len;
+            if (relative < 0 || relative > info->host_len) {
+                return -1;
+            }
+            return tls_client_hello_host_at(buffer, n, (size_t)relative);
+        }
+
+        /* Keep the original offset semantics for a contiguous host. */
         pos += info->host_pos;
-        
         if (flag & OFFSET_END)
             pos += info->host_len;
         else if (flag & OFFSET_MID)
-            pos += (info->host_len / 2);
+            pos += info->host_len / 2;
         else if (flag & OFFSET_RAND)
-            pos += (rand() % info->host_len);
+            pos += rand() % info->host_len;
     }
     else if (flag & OFFSET_RAND) {
         pos += lp + (rand() % (n - lp));
@@ -1039,12 +1079,17 @@ ssize_t desync(struct poolhd *pool,
     ssize_t skip = val->pair->round_sent;
     unsigned int part_skip = val->pair->part_sent;
     
-    if (!skip && LOG_ENABLED) {
+    if (!skip) {
         init_proto_info(buffer, *np, &info);
-        
+    }
+    if (!skip && LOG_ENABLED) {
         if (info.host_pos) {
-            LOG(LOG_S, "host: %.*s (%d)\n",
-                info.host_len, buffer + info.host_pos, info.host_pos);
+            if (info.host[0]) {
+                LOG(LOG_S, "host: %s (%d)\n", info.host, info.host_pos);
+            } else {
+                LOG(LOG_S, "host: %.*s (%d)\n",
+                    info.host_len, buffer + info.host_pos, info.host_pos);
+            }
         } else {
             INIT_HEX_STR(buffer, (*np > 16 ? 16 : *np));
             LOG(LOG_S, "bytes: %s (%zd)\n", HEX_STR, *np);
@@ -1052,6 +1097,9 @@ ssize_t desync(struct poolhd *pool,
     }
     if (!skip) {
         tamp(buffer, bfsize, np, &dp, &info);
+        /* TLS record insertion shifts SNI and can split it across records. */
+        memset(&info, 0, sizeof(info));
+        init_proto_info(buffer, *np, &info);
     }
     ssize_t n = *np;
     

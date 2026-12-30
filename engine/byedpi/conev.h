@@ -149,6 +149,9 @@ void loop_event(struct poolhd *pool);
 
 struct buffer *buff_pop(struct poolhd *pool, size_t size);
 
+/* Ensure that an owned buffer can hold needed bytes, preserving its data. */
+int buff_reserve(struct poolhd *pool, struct buffer **buff, size_t needed);
+
 void buff_push(struct poolhd *pool, struct buffer *buff);
 
 void buff_destroy(struct buffer *root);

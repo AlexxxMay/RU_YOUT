@@ -77,6 +77,15 @@ pub fn run(proxy_port: u16, strategy_title: &str) -> String {
         "6. YouTube через прокси RU_YOUT: {}",
         format_check(&via_proxy)
     ));
+    let video_via_proxy = if proxy.0 {
+        googlevideo_proxy_check(proxy_port)
+    } else {
+        (false, "порт не слушает".to_string())
+    };
+    lines.push(format!(
+        "6a. YouTube видеохост googlevideo.com через прокси: {}",
+        format_check(&video_via_proxy)
+    ));
 
     // 7. HTTPS к youtube напрямую
     let direct = http_check("https://www.youtube.com/generate_204", None, 8, Some(204));
@@ -115,6 +124,7 @@ pub fn run(proxy_port: u16, strategy_title: &str) -> String {
         log_tail,
         tcp,
         via_proxy,
+        video_via_proxy,
         direct,
         control,
         control_via_proxy,
@@ -244,6 +254,23 @@ fn curl_binary() -> &'static str {
 /// HTTPS-запрос: `proxy = None` — напрямую (мимо системного прокси),
 /// `Some(port)` — через локальный прокси обхода (CONNECT).
 fn http_check(url: &str, proxy: Option<u16>, timeout: u32, expected: Option<u16>) -> (bool, String) {
+    http_check_inner(url, proxy, timeout, expected, false)
+}
+
+/// Проверяет именно доступность TLS/HTTP хоста. Любой HTTP-ответ (в т.ч.
+/// 404 от корня googlevideo.com) доказывает, что соединение прошло; статус
+/// контента при этом не оценивается.
+fn http_reachability_check(url: &str, proxy: Option<u16>, timeout: u32) -> (bool, String) {
+    http_check_inner(url, proxy, timeout, None, true)
+}
+
+fn http_check_inner(
+    url: &str,
+    proxy: Option<u16>,
+    timeout: u32,
+    expected: Option<u16>,
+    allow_any_http: bool,
+) -> (bool, String) {
     let mut cmd = Command::new(curl_binary());
     cmd.arg("-sS")
         .arg("--max-time")
@@ -271,9 +298,13 @@ fn http_check(url: &str, proxy: Option<u16>, timeout: u32, expected: Option<u16>
     let code_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let http_code: u16 = code_text.parse().unwrap_or(0);
     if output.status.success() && http_code != 0 {
-        let ok = match expected {
-            Some(want) => http_code == want,
-            None => (200..400).contains(&http_code),
+        let ok = if allow_any_http {
+            true
+        } else {
+            match expected {
+                Some(want) => http_code == want,
+                None => (200..400).contains(&http_code),
+            }
         };
         return (ok, format!("HTTP {}", http_code));
     }
@@ -305,6 +336,12 @@ pub fn youtube_proxy_check(port: u16) -> (bool, String) {
     )
 }
 
+/// Отдельная проверка видеохоста: сайт YouTube может отвечать, пока
+/// googlevideo.com уже обрывается или не проходит через обход.
+pub fn googlevideo_proxy_check(port: u16) -> (bool, String) {
+    http_reachability_check("https://googlevideo.com/", Some(port), 8)
+}
+
 // ---------------------------------------------------------------------------
 // Вердикт
 // ---------------------------------------------------------------------------
@@ -316,13 +353,23 @@ fn verdict(
     log_tail: String,
     tcp: (bool, String, bool),
     via_proxy: (bool, String),
+    video_via_proxy: (bool, String),
     direct: (bool, String),
     control: (bool, String),
     control_via_proxy: (bool, String),
 ) -> String {
+    if via_proxy.0 && !video_via_proxy.0 {
+        return format!(
+            "Сайт YouTube через прокси доступен, но видеохост googlevideo.com не прошёл проверку: {}. \
+Это отделяет проблему видео от загрузки сайта/thumbnails. Проверьте fragmented ClientHello, \
+IPv4-only и QUIC; отправьте пункт 6a и хвост лога.",
+            video_via_proxy.1
+        );
+    }
     if via_proxy.0 {
-        return "Проверочный запрос YouTube через прокси RU_YOUT вернул HTTP 204. \
-Если сайт не открывается в браузере, проверьте его настройки прокси."
+        return "Проверочный запрос YouTube через прокси RU_YOUT вернул HTTP 204, а видеохост \
+googlevideo.com также ответил. Если видео всё равно не грузятся, проверьте QUIC и range-запросы \
+в браузере."
             .to_string();
     }
     if log_tail.contains("proxy: bind TCP listener: Address already in use") {
@@ -406,6 +453,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_host_failure_is_not_hidden_by_site_success() {
+        let report = verdict(
+            (true, String::new()),
+            (true, String::new()),
+            String::new(),
+            (true, String::new(), false),
+            (true, "HTTP 204".to_string()),
+            (false, "timeout".to_string()),
+            (true, "HTTP 204".to_string()),
+            (true, "HTTP 200".to_string()),
+            (true, "HTTP 200".to_string()),
+        );
+        assert!(report.contains("googlevideo.com"));
+        assert!(report.contains("fragmented ClientHello"));
+    }
+
+    #[test]
     fn clipboard_normalizes_report() {
         let input = " \t\r\n  Стратегия:\t МТС\u{a0} \r\n1. DNS: OK\r\n \r\n\t\r\n-- Вывод --\r\nдоступен\u{0}\r\n";
         assert_eq!(
@@ -427,6 +491,7 @@ mod tests {
             String::new(),
             (true, "".into(), false),
             (true, "HTTP 204".into()),
+            (true, "HTTP 200".into()),
             (false, "".into()),
             (true, "".into()),
             (true, "".into()),
@@ -443,6 +508,7 @@ mod tests {
             (true, "".into(), false),
             (false, "".into()),
             (false, "".into()),
+            (false, "".into()),
             (true, "".into()),
             (true, "".into()),
         );
@@ -456,6 +522,7 @@ mod tests {
             (true, "".into()),
             String::new(),
             (true, "".into(), false),
+            (false, "".into()),
             (false, "".into()),
             (true, "HTTP 204".into()),
             (true, "".into()),
@@ -471,6 +538,7 @@ mod tests {
             (true, "".into()),
             String::new(),
             (true, "".into(), false),
+            (false, "".into()),
             (false, "".into()),
             (false, "".into()),
             (true, "".into()),
@@ -492,6 +560,7 @@ mod tests {
             "4. DNS через DoH-резолвер",
             "5. TCP к www.youtube.com:443",
             "6. YouTube через прокси RU_YOUT",
+            "6a. YouTube видеохост googlevideo.com через прокси",
             "7. YouTube напрямую",
             "8. Контрольный сайт example.com напрямую",
             "9. Контрольный сайт example.com через прокси",

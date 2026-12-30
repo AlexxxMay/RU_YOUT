@@ -60,7 +60,7 @@ static char *strncasestr(const char *a, size_t as, const char *b, size_t bs)
         if (!p) {
             return 0;
         }
-        if ((p + bs) > (a + as)) {
+        if (bs > as - (size_t)(p - a)) {
             return 0;
         }
         if (!strncasecmp(p, b, bs)) {
@@ -332,9 +332,11 @@ int change_tls_sni(const char *host, char *buffer, ssize_t n, ssize_t nn)
 
 bool is_tls_chello(const char *buffer, size_t bsize)
 {
+    /* TLS 1.3 ClientHello also uses legacy record version 0x0303. */
     return (bsize > 5 &&
-        ANTOHS(buffer, 0) == 0x1603 &&
-        buffer[5] == 0x01);
+        (uint8_t)buffer[0] == 0x16 &&
+        (uint8_t)buffer[1] == 0x03 &&
+        (uint8_t)buffer[5] == 0x01);
 }
 
 
@@ -380,6 +382,31 @@ bool is_http(const char *buffer, size_t bsize)
 }
 
     
+static int parse_http_port(const char *start, const char *end, uint16_t *port)
+{
+    unsigned int value = 0;
+    if (start >= end) {
+        return 0;
+    }
+    for (const char *p = start; p < end; p++) {
+        if (!isdigit((unsigned char)*p)) {
+            return 0;
+        }
+        value = value * 10 + (unsigned int)(*p - '0');
+        if (value > 65535) {
+            return 0;
+        }
+    }
+    if (!value) {
+        return 0;
+    }
+    if (port) {
+        *port = (uint16_t)value;
+    }
+    return 1;
+}
+
+
 int parse_http(const char *buffer, size_t bsize, char **hs, uint16_t *port)
 {
     const char *host = buffer, *l_end;
@@ -397,26 +424,55 @@ int parse_http(const char *buffer, size_t bsize, char **hs, uint16_t *port)
     if (!(l_end = memchr(host, '\n', buff_end - host))) {
         return 0;
     }
-    for (; isspace((unsigned char) *(l_end - 1)); l_end--);
-    
-    const char *h_end = l_end - 1;
-    while (isdigit((unsigned char) *--h_end));
-    
-    if (*h_end != ':') {
-        if (port) *port = 80;
-        h_end = l_end;
+    while (l_end > host && isspace((unsigned char) *(l_end - 1))) {
+        l_end--;
     }
-    else if (port) {
-        char *end;
-        long i = strtol(h_end + 1, &end, 10);
-        if (i <= 0 || end != l_end || i > 0xffff)
-            return 0;
-        *port = i;
+    if (l_end <= host) {
+        return 0;
     }
+
+    const char *h_end = l_end;
     if (*host == '[') {
-        if (*--h_end != ']')
+        const char *close = memchr(host, ']', l_end - host);
+        if (!close) {
             return 0;
-        host++; 
+        }
+        if (close + 1 < l_end) {
+            if (close[1] != ':' || close + 2 >= l_end) {
+                return 0;
+            }
+            if (!parse_http_port(close + 2, l_end, port)) {
+                return 0;
+            }
+        }
+        else if (port) {
+            *port = 80;
+        }
+        host++;
+        h_end = close;
+    }
+    else {
+        const char *colon = 0;
+        for (const char *p = host; p < l_end; p++) {
+            if (*p == ':') {
+                colon = p;
+            }
+        }
+        if (colon) {
+            if (colon + 1 >= l_end) {
+                return 0;
+            }
+            if (!parse_http_port(colon + 1, l_end, port)) {
+                return 0;
+            }
+            h_end = colon;
+        }
+        else if (port) {
+            *port = 80;
+        }
+    }
+    if (h_end <= host) {
+        return 0;
     }
     *hs = (char *)host;
     return h_end - host;

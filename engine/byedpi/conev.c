@@ -342,12 +342,17 @@ void loop_event(struct poolhd *pool)
 
 struct buffer *buff_pop(struct poolhd *pool, size_t size)
 {
-    struct buffer *buff = pool->root_buff;  
+    struct buffer **link = &pool->root_buff;
+    while (*link && (*link)->size < size) {
+        link = &(*link)->next;
+    }
+    struct buffer *buff = *link;
     if (buff) {
-        pool->root_buff = buff->next;
+        *link = buff->next;
+        buff->next = 0;
         pool->buff_count--;
     }
-    else {
+    if (!buff) {
         buff = malloc(sizeof(struct buffer) + size);
         if (!buff) {
             uniperror("malloc");
@@ -377,6 +382,31 @@ void buff_push(struct poolhd *pool, struct buffer *buff)
     
     pool->root_buff = buff;
     pool->buff_count++;
+}
+
+
+int buff_reserve(struct poolhd *pool, struct buffer **buff, size_t needed)
+{
+    if (!buff || !*buff) {
+        return -1;
+    }
+    struct buffer *old = *buff;
+    if (old->size >= needed) {
+        return 0;
+    }
+
+    struct buffer *next = buff_pop(pool, needed);
+    if (!next) {
+        return -1;
+    }
+    if (old->lock > 0) {
+        memcpy(next->data, old->data, (size_t)old->lock);
+    }
+    next->lock = old->lock;
+    next->offset = old->offset;
+    buff_push(pool, old);
+    *buff = next;
+    return 0;
 }
 
 
