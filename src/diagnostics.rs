@@ -554,7 +554,10 @@ fn http_check_inner(
 
 fn curl_resolve_arg(url: &str, ip: &str) -> Option<String> {
     let authority = url.strip_prefix("https://")?.split('/').next()?;
-    let (host, port) = authority.rsplit_once(':')?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some(parts) => parts,
+        None => (authority, "443"),
+    };
     Some(format!("{}:{}:{}", host, port, ip))
 }
 
