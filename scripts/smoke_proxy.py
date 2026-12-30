@@ -171,6 +171,31 @@ def coalesced_request(scheme, proxy_port, target_port, cert, initial_split=0):
         raw.close()
 
 
+def auto_reconnect_request(engine, proxy_port, target_port, cert, directory):
+    """A reconnect must not inject a second HTTP CONNECT response into TLS."""
+    log = directory / "auto-reconnect.log"
+    # Keep a bound, non-listening socket: connections to it are refused, while
+    # no other process can accidentally claim the port during the test.
+    with socket.socket() as closed:
+        closed.bind((LOOPBACK, 0))
+        closed_port = closed.getsockname()[1]
+        args = [
+            "--proto=t,h", "--connect-to", f"tcp://{LOOPBACK}:{closed_port}",
+            "--auto=c", "--auto-mode=o,s", "--split", "1+s", "-x", "1",
+        ]
+        try:
+            with engine_process(engine, proxy_port, log, args) as child:
+                wait_until_ready(child, proxy_port)
+                coalesced_request("http", proxy_port, target_port, cert)
+        except Exception:
+            if log.exists():
+                print(log.read_text(errors="replace"), flush=True)
+            raise
+    report = log.read_text(errors="replace")
+    if "save: ip=" not in report or "desync TCP: group=1" not in report:
+        raise RuntimeError(f"auto-reconnect did not select the second group:\n{report}")
+
+
 def run(engine, directory, engine_args):
     log = directory / "engine.log"
     cert = directory / "cert.pem"
@@ -218,6 +243,8 @@ def run(engine, directory, engine_args):
             if report.count("proxy: outbound TCP socket AF_INET\n") < 2 or "socket AF_INET6" in report:
                 raise RuntimeError(f"IPv4-only mode did not use native IPv4 for both protocols:\n{report}")
             print("IPv4-only mode: native AF_INET verified for both CONNECT and SOCKS5")
+            auto_reconnect_request(engine, proxy_port, fixture.server_port, cert, directory)
+            print("Auto-reconnect: second group preserved the TLS stream without a duplicate HTTP response")
         except Exception:
             if log.exists():
                 print(log.read_text(errors="replace"), flush=True)

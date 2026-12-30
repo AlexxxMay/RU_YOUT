@@ -645,8 +645,11 @@ int connect_hook(struct poolhd *pool, struct eval *val,
         && (params.mode & (MODE_SOCKS | MODE_HTTP | MODE_RAWTLS));
     bool proxy_request = val->flag == FLAG_S4 || val->flag == FLAG_S5
         || val->flag == FLAG_HTTP;
+    /* During reconnect pair still points to the old remote connection.  The
+     * proxy handshake was already answered, so only an initial request may
+     * send another CONNECT/SOCKS5 success response. */
     bool first_proxy_buffer = proxy_request && val->buff
-        && val->cb != &recv_and_connect;
+        && !val->pair && val->cb != &recv_and_connect;
     bool reassembly = params.delay_conn || request_reasm_needed();
     bool proxy_buffer_wait = first_proxy_buffer && reassembly
         && client_request_status(val->buff->data,
