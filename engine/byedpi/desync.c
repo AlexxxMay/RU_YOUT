@@ -464,8 +464,11 @@ static int bpf_fds[BPF_DEV_MAX];
 static int bpf_dlts[BPF_DEV_MAX];
 static char bpf_ifn[BPF_DEV_MAX][IFNAMSIZ];
 static int bpf_n = 0;
-static char *bpf_rbuf = NULL;
-static size_t bpf_rlen = 0;
+/* XNU requires each read() to use exactly that descriptor's BIOCGBLEN
+ * value.  Interfaces can have different buffer sizes, so keep a buffer per
+ * descriptor instead of sharing the first interface's size. */
+static char *bpf_rbuf[BPF_DEV_MAX];
+static size_t bpf_rlen[BPF_DEV_MAX];
 static time_t bpf_next_scan = 0;
 // Счётчики для «снифер пуст» (0.1.3): пакеты вообще / ошибки L2 / IPv4 /
 // TCP / совпадения с нашим соединением. Копятся с старта движка.
@@ -496,27 +499,39 @@ static void bpf_scan(void)
         }
         if (fd < 0) break;
         unsigned int blen = BPF_REQ_LEN;
-        if (ioctl(fd, BIOCSBLEN, &blen) < 0) blen = BPF_REQ_LEN;
+        /* BIOCSBLEN may clamp or reject the request.  In either case query
+         * the actual size: read() returns EINVAL for any other length.  If
+         * setting it fails, the descriptor's default buffer is still usable. */
+        (void)ioctl(fd, BIOCSBLEN, &blen);
+        if (ioctl(fd, BIOCGBLEN, &blen) < 0 || blen == 0) {
+            close(fd);
+            continue;
+        }
         struct ifreq ifr;
         memset(&ifr, 0, sizeof(ifr));
         strncpy(ifr.ifr_name, p->ifa_name, IFNAMSIZ - 1);
         if (ioctl(fd, BIOCSETIF, &ifr) < 0) { close(fd); continue; }
         unsigned int imm = 1;                  // пакеты сразу, не по порогу
-        ioctl(fd, BIOCIMMEDIATE, &imm);
+        (void)ioctl(fd, BIOCIMMEDIATE, &imm);
+        unsigned int see_sent = 1;             // исходящие SYN/ACK тоже нужны
+#ifdef BIOCSSEESENT
+        (void)ioctl(fd, BIOCSSEESENT, &see_sent);
+#else
+        (void)see_sent;
+#endif
         unsigned int dlt = 0;
         if (ioctl(fd, BIOCGDLT, &dlt) < 0) dlt = 0;
+        char *rbuf = malloc(blen);
+        if (!rbuf) { close(fd); continue; }
         bpf_fds[bpf_n] = fd;
         bpf_dlts[bpf_n] = (int)dlt;
+        bpf_rbuf[bpf_n] = rbuf;
+        bpf_rlen[bpf_n] = blen;
         strncpy(bpf_ifn[bpf_n], p->ifa_name, IFNAMSIZ - 1);
         bpf_ifn[bpf_n][IFNAMSIZ - 1] = '\0';
         bpf_n++;
-        LOG(LOG_E, "fake: sniffer: ifc=%s dlt=%u fd=%d\n",
-            bpf_ifn[bpf_n - 1], dlt, fd);
-        if (!bpf_rbuf && blen > 0) {
-            bpf_rlen = blen;
-            bpf_rbuf = malloc(bpf_rlen);
-            if (!bpf_rbuf) bpf_rlen = 0;
-        }
+        LOG(LOG_E, "fake: sniffer: ifc=%s dlt=%u fd=%d buf=%u\n",
+            bpf_ifn[bpf_n - 1], dlt, fd, blen);
     }
     freeifaddrs(ifa);
     if (bpf_n == 0)
@@ -532,9 +547,10 @@ static void bpf_scan_due(void)
 // в мусоре чужого трафика, если буфер успел заполниться (0.1.3).
 static void bpf_flush(void)
 {
-    if (!bpf_rbuf) return;
-    for (int i = 0; i < bpf_n; i++)
-        while (read(bpf_fds[i], bpf_rbuf, bpf_rlen) > 0) {}
+    for (int i = 0; i < bpf_n; i++) {
+        if (!bpf_rbuf[i] || !bpf_rlen[i]) continue;
+        while (read(bpf_fds[i], bpf_rbuf[i], bpf_rlen[i]) > 0) {}
+    }
 }
 
 // Смещение IP внутри кадра по типу ссылки BPF.0 — ок.
@@ -579,15 +595,22 @@ static int bpf_l2_ip_off(int dlt, const char *pkt, unsigned int len,
 void desync_raw_init(void)
 {
     static int logged = 0;
+    static int flushed = 0;
     if (geteuid() == 0) {
         if (raw_fd < 0) raw_socket();
         bpf_scan_due();
-        bpf_flush();            // чистая буферная полоса под SYN-ACK
+        /* Flush only the initial empty capture.  Flushing on every new
+         * connection would discard SYN-ACK/data needed by other active
+         * connections sharing the same BPF descriptors. */
+        if (!flushed && bpf_n > 0) {
+            bpf_flush();
+            flushed = 1;
+        }
     }
     if (!logged) {
         logged = 1;
         LOG(LOG_E, "fake: sniffer: raw_fd=%d bpf=%d euid=%d buf=%zu\n",
-            raw_fd, bpf_n, (int)geteuid(), bpf_rlen);
+            raw_fd, bpf_n, (int)geteuid(), bpf_n ? bpf_rlen[0] : 0);
     }
 }
 
@@ -596,24 +619,48 @@ struct raw_tuple {
     uint16_t sport, dport;
 };
 
+/* The engine normally uses an IPv6 socket with an IPv4-mapped destination
+ * unless -X is supplied.  Raw fake sending itself is IPv4-only, but a mapped
+ * connection still has a real IPv4 tuple and must not be rejected merely
+ * because getsockname()/getpeername() report AF_INET6. */
+static int raw_tuple_addr(const struct sockaddr *sa, socklen_t len,
+        struct in_addr *addr, uint16_t *port)
+{
+    if (sa->sa_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)sa;
+        *addr = a->sin_addr;
+        *port = a->sin_port;
+        return 0;
+    }
+    if (sa->sa_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)sa;
+        if (IN6_IS_ADDR_V4MAPPED(&a->sin6_addr)) {
+            memcpy(addr, &a->sin6_addr.s6_addr[12], sizeof(*addr));
+            *port = a->sin6_port;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+
 static int get_raw_tuple(int fd, struct raw_tuple *t)
 {
-    struct sockaddr_in a;
+    struct sockaddr_storage a;
     socklen_t l = sizeof(a);
     if (getsockname(fd, (struct sockaddr *)&a, &l) < 0
-            || a.sin_family != AF_INET) return -1;
-    t->saddr = a.sin_addr;
-    t->sport = a.sin_port;
+            || raw_tuple_addr((struct sockaddr *)&a, l,
+                &t->saddr, &t->sport) < 0) return -1;
     l = sizeof(a);
     if (getpeername(fd, (struct sockaddr *)&a, &l) < 0
-            || a.sin_family != AF_INET) return -1;
-    t->daddr = a.sin_addr;
-    t->dport = a.sin_port;
+            || raw_tuple_addr((struct sockaddr *)&a, l,
+                &t->daddr, &t->dport) < 0) return -1;
     return 0;
 }
 
-// Сегмент с явно заданными seq/ack. Заголовки собираются побайтово
-// (сетевой порядок), чтобы не зависеть от раскладки struct tcphdr.
+// Сегмент с явно заданными seq/ack в host byte order. Заголовки собираются
+// побайтово (сетевой порядок на провод), чтобы не зависеть от раскладки
+// struct tcphdr.
 static int raw_send(const struct raw_tuple *t, uint32_t seq, uint32_t ack,
                     const char *payload, size_t plen, uint8_t ttl, int badsum)
 {
@@ -657,8 +704,10 @@ static int raw_send(const struct raw_tuple *t, uint32_t seq, uint32_t ack,
     char *th = buf + 20;
     memcpy(th + 0, &t->sport, 2);
     memcpy(th + 2, &t->dport, 2);
-    memcpy(th + 4, &seq, 4);
-    memcpy(th + 8, &ack, 4);
+    uint32_t seqnet = htonl(seq);
+    uint32_t acknet = htonl(ack);
+    memcpy(th + 4, &seqnet, 4);
+    memcpy(th + 8, &acknet, 4);
     th[12] = 0x50;                    // data offset = 5 слов
     th[13] = 0x18;                    // PSH+ACK
     uint16_t win = htons(65535);
@@ -679,10 +728,14 @@ static int raw_send(const struct raw_tuple *t, uint32_t seq, uint32_t ack,
 
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
+#ifdef __APPLE__
+    dst.sin_len = sizeof(dst);
+#endif
     dst.sin_family = AF_INET;
     dst.sin_addr = t->daddr;
     ssize_t s = sendto(fd, buf, total, 0,
         (struct sockaddr *)&dst, sizeof(dst));
+    if (s < 0) uniperror("sendto RAW");
     free(buf);
     return s == (ssize_t)total ? 0 : -1;
 }
@@ -695,8 +748,8 @@ static int raw_send(const struct raw_tuple *t, uint32_t seq, uint32_t ack,
 struct seq_entry {
     uint32_t saddr, daddr;   // network order: локальный / сервер
     uint16_t sport, dport;
-    uint32_t our_seq;        // network order: seq fake (= серверный ack)
-    uint32_t our_ack;        // network order: ack fake (= наша rcv_nxt)
+    uint32_t our_seq;        // host order: seq fake (= серверный ack)
+    uint32_t our_ack;        // host order: ack fake (= наша rcv_nxt)
     uint8_t valid;
 };
 #define SEQ_CACHE_N 64
@@ -738,7 +791,7 @@ static struct seq_entry *seq_slot(const struct raw_tuple *t)
 // Разбор одного IP-пакета (без L2): обновляет запись соединения или
 // кольцо SYN-ACK. Общий для raw-сокета и BPF.
 static void seq_handle_ip(const char *buf, ssize_t n,
-        const struct raw_tuple *t, struct seq_entry **pe)
+        const struct raw_tuple *t, struct seq_entry **pe, int ip_len_network)
 {
     if (n < 40) return;
     if ((buf[0] >> 4) != 4) return;              // не IPv4
@@ -757,10 +810,24 @@ static void seq_handle_ip(const char *buf, ssize_t n,
     if (flags & 0x04) return;                    // RST
     int doff = ((rth[12] >> 4) & 0x0F) * 4;
     if (doff < 20 || n < ihl + doff) return;
+    /* XNU converts ip_len to host order before delivering a raw-socket
+     * packet, but a BPF frame still contains the wire-order field.  Use
+     * ip_len for the payload size: an Ethernet capture can include padding,
+     * and a short capture can omit the payload entirely. */
+    uint16_t ip_len;
+    memcpy(&ip_len, buf + 2, 2);
+    if (ip_len_network) ip_len = ntohs(ip_len);
+    if (ip_len < (uint16_t)(ihl + doff)) return;
     uint32_t seq, ack;
     memcpy(&seq, rth + 4, 4);
     memcpy(&ack, rth + 8, 4);
-    uint32_t payload = (uint32_t)(n - ihl - doff);
+    /* TCP sequence/acknowledgement numbers are network byte order on wire.
+     * Store them in host order: raw_send() serializes them again, and the
+     * monotonic comparisons below must compare sequence values, not their
+     * little-endian byte-reversed representations. */
+    seq = ntohl(seq);
+    ack = ntohl(ack);
+    uint32_t payload = (uint32_t)(ip_len - ihl - doff);
     // Наша rcv_nxt: seq пакета (+1 за SYN/FIN) + данные.
     uint32_t rcv = seq;
     if (flags & 0x02) rcv++;
@@ -807,14 +874,14 @@ static void seq_drain(const struct raw_tuple *t, struct seq_entry **pe)
         for (;;) {
             ssize_t n = recv(raw_fd, buf, sizeof(buf), 0);
             if (n < 40) break;                   // EAGAIN / короткий
-            seq_handle_ip(buf, n, t, pe);
+            seq_handle_ip(buf, n, t, pe, 0);
         }
     }
     bpf_scan_due();
-    if (!bpf_rbuf) return;
     for (int i = 0; i < bpf_n; i++) {
+        if (!bpf_rbuf[i] || !bpf_rlen[i]) continue;
         for (;;) {
-            ssize_t n = read(bpf_fds[i], bpf_rbuf, bpf_rlen);
+            ssize_t n = read(bpf_fds[i], bpf_rbuf[i], bpf_rlen[i]);
             if (n < 0) {                         // EAGAIN — конец очереди
                 if (errno != EAGAIN && errno != EWOULDBLOCK) sq_rderr++;
                 break;
@@ -823,11 +890,11 @@ static void seq_drain(const struct raw_tuple *t, struct seq_entry **pe)
             ssize_t off = 0;
             while (off + (ssize_t)sizeof(struct bpf_hdr) <= n) {
                 struct bpf_hdr h;
-                memcpy(&h, bpf_rbuf + off, sizeof(h));
+                memcpy(&h, bpf_rbuf[i] + off, sizeof(h));
                 if (h.bh_hdrlen < sizeof(struct bpf_hdr)
                         || off + (ssize_t)h.bh_hdrlen > n)
                     break;
-                const char *pkt = bpf_rbuf + off + h.bh_hdrlen;
+                const char *pkt = bpf_rbuf[i] + off + h.bh_hdrlen;
                 if (off + (ssize_t)h.bh_hdrlen + (ssize_t)h.bh_caplen > n)
                     break;
                 sq_pkts++;
@@ -835,7 +902,7 @@ static void seq_drain(const struct raw_tuple *t, struct seq_entry **pe)
                 if (bpf_l2_ip_off(bpf_dlts[i], pkt, h.bh_caplen, &ip_off) == 0
                         && h.bh_caplen > ip_off)
                     seq_handle_ip(pkt + ip_off, (ssize_t)h.bh_caplen - ip_off,
-                        t, pe);
+                        t, pe, 1);
                 else
                     sq_l2err++;
                 off += (ssize_t)BPF_WORDALIGN(h.bh_hdrlen + h.bh_caplen);
@@ -1231,6 +1298,17 @@ static void tamp(char *buffer, size_t bfsize, ssize_t *n,
         long lp = 0;
         struct part part;
         int i = 0, r = 0, rc = 0;
+        /* Keep an immutable view for offset calculation.  part_tls()
+         * inserts record headers and moves SNI; parsing the mutated buffer
+         * with the original length makes host_at() fail on the next tlsrec
+         * when SNI crosses a record boundary. */
+        size_t original_n = (size_t)*n;
+        char *offset_buffer = malloc(original_n);
+        if (!offset_buffer) {
+            LOG(LOG_E, "tlsrec: offset buffer allocation failed\n");
+            return;
+        }
+        memcpy(offset_buffer, buffer, original_n);
         
         for (; r > 0 || i < dp->tlsrec_n; rc++, r--) {
             if (r <= 0) {
@@ -1239,7 +1317,7 @@ static void tamp(char *buffer, size_t bfsize, ssize_t *n,
             }
             long pos = rc * 5;
             pos += gen_offset(part.pos, 
-                part.flag, buffer, *n - pos, lp, info);
+                part.flag, offset_buffer, original_n, lp, info);
                 
             if (part.pos < 0 || part.flag) {
                 pos -= 5;
@@ -1258,6 +1336,7 @@ static void tamp(char *buffer, size_t bfsize, ssize_t *n,
             *n += 5;
             lp = pos + 5;
         }
+        free(offset_buffer);
     }
 }
 

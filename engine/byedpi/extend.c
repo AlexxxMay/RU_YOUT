@@ -594,6 +594,16 @@ static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
     if (!val->buff && !(val->buff = buff_pop(pool, params.bfsize))) {
         return -1;
     }
+    bool reassembly = params.delay_conn || request_reasm_needed();
+    int status = client_request_status(val->buff->data,
+        (size_t)val->buff->lock);
+    /* A proxy CONNECT and its first payload may arrive in one recv().  The
+     * payload is already in val->buff; do not wait for another packet just
+     * because the proxy response has not been sent yet. */
+    if (status != REQUEST_WAIT || !reassembly || val->buff->lock >= 128 * 1024) {
+        return connect_hook(pool, val, &val->addr, &on_connect);
+    }
+
     struct buffer *incoming = buff_pop(pool, params.bfsize);
     if (!incoming) {
         return -1;
@@ -620,9 +630,8 @@ static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
     val->round_count = 1;
     buff_push(pool, incoming);
 
-    int status = client_request_status(val->buff->data,
-        (size_t)val->buff->lock);
-    if (status == REQUEST_WAIT && val->buff->lock < 128 * 1024) {
+    status = client_request_status(val->buff->data, (size_t)val->buff->lock);
+    if (status == REQUEST_WAIT && reassembly && val->buff->lock < 128 * 1024) {
         return 0;
     }
     return connect_hook(pool, val, &val->addr, &on_connect);
@@ -634,18 +643,40 @@ int connect_hook(struct poolhd *pool, struct eval *val,
 {
     bool local_request = val->flag != FLAG_CONN
         && (params.mode & (MODE_SOCKS | MODE_HTTP | MODE_RAWTLS));
+    bool proxy_request = val->flag == FLAG_S4 || val->flag == FLAG_S5
+        || val->flag == FLAG_HTTP;
+    bool first_proxy_buffer = proxy_request && val->buff
+        && val->cb != &recv_and_connect;
+    bool reassembly = params.delay_conn || request_reasm_needed();
+    bool proxy_buffer_wait = first_proxy_buffer && reassembly
+        && client_request_status(val->buff->data,
+            (size_t)val->buff->lock) == REQUEST_WAIT;
     /* A host/proto group cannot be selected until the first request has
      * been accumulated. Do this before find_dp(), which otherwise sees no
-     * buffer and can cache the wrong group. */
-    if (!val->buff && local_request
-            && (params.delay_conn || request_reasm_needed())) {
+     * buffer and can cache the wrong group.  A buffered payload after a
+     * proxy CONNECT also takes this path so its success response is sent
+     * before on_tunnel() writes the payload to the remote socket. */
+    if (local_request && val->cb != &recv_and_connect
+            && (first_proxy_buffer || (!val->buff && reassembly))) {
         if (resp_error(val->fd, 0, val->flag) < 0) {
             uniperror("send");
             return -1;
         }
-        val->cb = &recv_and_connect;
         val->addr = *dst;
-        return 0;
+        if (first_proxy_buffer && !proxy_buffer_wait) {
+            /* A complete first payload is already buffered.  Waiting for
+             * another client read before create_conn() deadlocks: the client
+             * is waiting for the CONNECT response/TLS server, not sending
+             * more bytes.  create_conn() will install on_ignore() while the
+             * outbound connection is pending.  An incomplete payload still
+             * follows recv_and_connect() so host/proto selection can wait
+             * for the rest of the request. */
+            val->cb = &on_ignore;
+        }
+        else {
+            val->cb = &recv_and_connect;
+            return 0;
+        }
     }
 
     if (!val->dp) {

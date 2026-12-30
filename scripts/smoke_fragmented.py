@@ -204,7 +204,8 @@ def run(engine, directory):
         # The first group must not capture localhost before the buffered SNI
         # is available. The second group is the expected host-specific one.
         "--hosts", ":other.invalid", "--split", "1+s", "-A", "n",
-        "--hosts", ":localhost", "--split", "1+s", "--tlsrec", "1+s",
+        "--hosts", ":localhost", "--split", "1+s",
+        "--tlsrec", "1+s", "--tlsrec", "3+s",
     ]
     try:
         with log.open("wb") as output:
@@ -224,6 +225,11 @@ def run(engine, directory):
                 if "desync TCP: group=1" not in log_text:
                     raise RuntimeError("buffered SNI selected the wrong host group")
                 print("PASS: host-specific group selected after buffered SNI")
+                if "tlsrec cancel:" in log_text or "tlsrec error:" in log_text:
+                    raise RuntimeError("a repeated tlsrec transformation was cancelled")
+                if log_text.count("tlsrec: pos=") < 4:
+                    raise RuntimeError("both tlsrec operations did not run for both TLS requests")
+                print("PASS: repeated tlsrec preserves multi-record SNI offsets")
             finally:
                 if child.poll() is None:
                     child.terminate()
