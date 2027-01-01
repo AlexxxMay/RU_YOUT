@@ -300,7 +300,18 @@ mod tests {
     fn youtube_host_and_protocol_scope_survives_auto_fallback() {
         for id in ["youtube", "youtube-video"] {
             let args = split_args(strategy(id).args);
-            let count = |option: &str| args.iter().filter(|a| a.as_str() == option).count();
+            // Опции поддерживают обе синтаксические формы: `--proto t,h`
+            // и `--proto=t,h`. `--auto-mode` при этом не считается `--auto`.
+            let count = |option: &str| {
+                args.iter()
+                    .filter(|a| {
+                        a.as_str() == option
+                            || a.as_str()
+                                .strip_prefix(option)
+                                .is_some_and(|rest| rest.starts_with('='))
+                    })
+                    .count()
+            };
             let groups = count("--auto") + 1;
             assert_eq!(count("--hosts"), groups, "потерян --hosts в fallback {}", id);
             assert_eq!(count("--proto"), groups, "потерян --proto в fallback {}", id);
