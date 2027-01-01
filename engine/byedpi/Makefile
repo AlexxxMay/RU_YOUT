@@ -4,8 +4,8 @@ CPPFLAGS = -D_DEFAULT_SOURCE
 CFLAGS += -I. -std=c99 -O2 -Wall -Wno-unused -Wextra -Wno-unused-parameter -pedantic
 WIN_LDFLAGS = -lws2_32 -lmswsock
 
-HEADERS = conev.h desync.h error.h extend.h kavl.h mpool.h packets.h params.h proxy.h win_service.h
-SRC = packets.c main.c conev.c proxy.c desync.c mpool.c extend.c
+HEADERS = conev.h desync.h error.h extend.h kavl.h mpool.h packets.h params.h proxy.h request.h win_service.h
+SRC = packets.c request.c main.c conev.c proxy.c desync.c mpool.c extend.c
 WIN_SRC = win_service.c
 
 OBJ = $(SRC:.c=.o)
@@ -15,6 +15,13 @@ PREFIX := /usr/local
 INSTALL_DIR := $(DESTDIR)$(PREFIX)/bin/
 
 all: $(TARGET)
+
+.PHONY: test
+test: request_test
+	./request_test
+
+request_test: request_test.c request.c packets.c request.h packets.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ request_test.c request.c packets.c $(LDFLAGS)
 
 $(TARGET): $(OBJ)
 	$(CC) -o $(TARGET) $(OBJ) $(LDFLAGS)
@@ -27,7 +34,7 @@ $(OBJ): $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $<
 
 clean:
-	rm -f $(TARGET) $(TARGET).exe $(OBJ) $(WIN_OBJ)
+	rm -f $(TARGET) $(TARGET).exe $(OBJ) $(WIN_OBJ) request_test
 
 install: $(TARGET)
 	mkdir -p $(INSTALL_DIR)

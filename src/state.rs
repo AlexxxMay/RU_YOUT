@@ -83,6 +83,11 @@ pub struct Inner {
     pub dns: Option<DnsServer>,
     /// Поколение сеанса: мониторинг прошлого поколения завершается.
     pub generation: u64,
+    /// Выбор стратегии во время запуска ожидает завершения текущего сеанса.
+    pub restart_pending: bool,
+    /// Предыдущий restart не удался; повторный выбор того же пресета
+    /// должен снова попытаться применить его к сохранённому сеансу.
+    pub restart_retry: bool,
 }
 
 /// Приёмник обновлений состояния (мост к WKWebView или пустой в тестах).
@@ -122,6 +127,8 @@ impl App {
                 root_active: false,
                 dns: None,
                 generation: 0,
+                restart_pending: false,
+                restart_retry: false,
             }),
             ui,
             ready_started: AtomicBool::new(false),
@@ -231,6 +238,7 @@ impl App {
             inner.status = "Запуск движка…".to_string();
             inner.warning = None;
             inner.error = None;
+            inner.restart_retry = false;
         }
         self.push_state();
         let app = self.clone();
@@ -250,6 +258,8 @@ impl App {
             inner.status = "Обход DPI выключен".to_string();
             inner.error = Some(message);
             inner.root_active = false;
+            inner.restart_pending = false;
+            inner.restart_retry = false;
         }
         self.push_state();
     }
@@ -267,10 +277,16 @@ impl App {
     }
 
     fn start_worker(self: &Arc<Self>) {
-        let settings = self.lock().settings.clone();
+        let (settings, restore_required) = {
+            let inner = self.lock();
+            (
+                inner.settings.clone(),
+                inner.settings.session_active || inner.root_active,
+            )
+        };
 
         // 0. Незавершённый прошлый сеанс: восстановить сеть до всего.
-        if settings.session_active {
+        if restore_required {
             self.set_status("Восстановление сети после прошлого сеанса…");
             if let Err(e) = self.restore_network() {
                 return self.fail_start(format!(
@@ -482,7 +498,7 @@ impl App {
             check = diagnostics::youtube_proxy_check(settings.proxy_port);
         }
 
-        let generation = {
+        let (generation, restart) = {
             let mut inner = self.lock();
             inner.phase = Phase::On;
             inner.error = None;
@@ -495,7 +511,9 @@ impl App {
             } else {
                 inner.status = "Прокси запущен · доступ к YouTube не подтверждён".to_string();
                 let base = format!(
-                    "Прокси запущен, но проверка YouTube не пройдена: {}. Если видео не грузятся — отключите QUIC в браузере (chrome://flags/#enable-quic → Disabled). Запустите диагностику в настройках.",
+                    "Прокси запущен, но проверка YouTube не прошла: {}. \
+                    Запустите диагностику в настройках: она покажет этап сбоя, \
+                    сравнит прямой и проксированный TLS и сохранит точную строку curl.",
                     check.1
                 );
                 inner.warning = Some(match startup_warning {
@@ -504,10 +522,16 @@ impl App {
                 });
             }
             inner.generation += 1;
-            inner.generation
+            let restart = inner.restart_pending;
+            inner.restart_pending = false;
+            (inner.generation, restart)
         };
         self.push_state();
-        self.spawn_monitor(generation);
+        if restart {
+            self.begin_restart();
+        } else {
+            self.spawn_monitor(generation);
+        }
     }
 
     /// Порт занят: если слушает наш движок — останавливаем (своим сигналом
@@ -653,6 +677,8 @@ impl App {
             inner.status = "Обход DPI выключен".to_string();
             inner.warning = None;
             inner.error = None;
+            inner.restart_pending = false;
+            inner.restart_retry = false;
         }
         self.push_state();
     }
@@ -684,11 +710,15 @@ impl App {
 
     /// Восстановление системной сети (с учётом флагов сеанса).
     fn restore_network(&self) -> Result<(), String> {
-        let (active, dns) = {
+        let (active, dns, root_active) = {
             let inner = self.lock();
-            (inner.settings.session_active, inner.settings.session_dns)
+            (
+                inner.settings.session_active,
+                inner.settings.session_dns,
+                inner.root_active,
+            )
         };
-        if !active {
+        if !active && !root_active {
             return Ok(());
         }
         self.restore_network_with(dns)
@@ -799,38 +829,163 @@ impl App {
         self.push_state();
     }
 
+    /// Начинает перезапуск активного сеанса. Старый процесс остаётся
+    /// единственным владельцем порта до успешного восстановления сети.
+    fn begin_restart(self: &Arc<Self>) {
+        {
+            let mut inner = self.lock();
+            if inner.phase != Phase::On {
+                return;
+            }
+            inner.generation += 1;
+            inner.phase = Phase::Starting;
+            inner.status = "Применение стратегии…".to_string();
+            inner.warning = None;
+            inner.error = None;
+            inner.restart_pending = false;
+            inner.restart_retry = false;
+        }
+        self.push_state();
+        let app = self.clone();
+        let spawned = thread::Builder::new()
+            .name("ru-yout-restart".into())
+            .spawn(move || app.restart_worker());
+        if spawned.is_err() {
+            self.restart_failed("Не удалось запустить перезапуск стратегии.".to_string());
+        }
+    }
+
+    fn restart_failed(self: &Arc<Self>, message: String) {
+        let (phase, generation) = {
+            let mut inner = self.lock();
+            let old_session = inner.settings.session_active
+                || inner.root_active
+                || inner.engine.is_some();
+            inner.phase = if old_session { Phase::On } else { Phase::Off };
+            inner.status = if old_session {
+                "Старый сеанс сохранён; стратегия не применена".to_string()
+            } else {
+                "Обход DPI выключен; стратегия не применена".to_string()
+            };
+            inner.error = Some(message);
+            inner.restart_pending = false;
+            inner.restart_retry = old_session;
+            (inner.phase, inner.generation)
+        };
+        self.push_state();
+        if phase == Phase::On {
+            self.spawn_monitor(generation);
+        }
+    }
+
+    /// Останавливает текущий сеанс до запуска нового. ROOT_PID и пользовательский
+    /// child обрабатываются отдельно: disable script останавливает root-движок,
+    /// а UserEngine::stop ждёт и при необходимости добивает свой процесс.
+    fn stop_active_session(&self) -> Result<(), String> {
+        // restore_network также останавливает root-движок, если флаги
+        // сеанса уже были сброшены, но root_active ещё не очищен.
+        self.restore_network()?;
+        self.stop_user_engine();
+        self.stop_dns();
+        {
+            let mut inner = self.lock();
+            inner.root_active = false;
+            inner.phase = Phase::Off;
+            inner.status = "Обход DPI выключен".to_string();
+            inner.warning = None;
+            inner.error = None;
+            inner.generation += 1;
+            inner.restart_pending = false;
+            inner.restart_retry = false;
+        }
+        self.push_state();
+        Ok(())
+    }
+
+    fn restart_worker(self: Arc<Self>) {
+        if let Err(error) = self.stop_active_session() {
+            self.restart_failed(format!(
+                "Не удалось остановить старый сеанс: {}. Повторите выбор стратегии.",
+                error
+            ));
+            return;
+        }
+        self.start();
+    }
+
+    fn request_strategy_restart(self: &Arc<Self>) {
+        let phase = self.lock().phase;
+        match phase {
+            Phase::On => self.begin_restart(),
+            Phase::Starting => {
+                self.lock().restart_pending = true;
+                self.set_status("Стратегия будет применена после запуска…");
+            }
+            Phase::Off => {
+                self.lock().restart_retry = false;
+            }
+        }
+    }
+
     /// Выбор стратегии: пресет подставляет свои аргументы («Пользовательская»
-    /// сохраняет текущий текст как отправную точку — как в 0.0.x).
-    pub fn select_strategy(&self, id: &str) {
+    /// сохраняет текущий текст как отправную точку — как в 0.0.x). При активном
+    /// сеансе старый движок останавливается до запуска нового, чтобы не осталось
+    /// двух владельцев одного порта.
+    pub fn select_strategy(self: &Arc<Self>, id: &str) {
         if !strategies::is_known_id(id) {
             return;
         }
-        {
+        let changed = {
             let mut inner = self.lock();
-            inner.settings.strategy = id.to_string();
-            if id != "custom" {
-                inner.settings.custom_args = strategies::strategy(id).args.to_string();
+            let old_strategy = inner.settings.strategy.clone();
+            let old_custom = inner.settings.custom_args.clone();
+            let new_custom = if id == "custom" {
+                old_custom.clone()
+            } else {
+                strategies::strategy(id).args.to_string()
+            };
+            let changed = old_strategy.as_str() != id || old_custom != new_custom;
+            if changed {
+                inner.settings.strategy = id.to_string();
+                inner.settings.custom_args = new_custom;
+                inner.settings.save();
             }
-            inner.settings.save();
-        }
+            let retry = inner.restart_retry;
+            changed || retry
+        };
         self.push_state();
+        if changed {
+            self.request_strategy_restart();
+        }
     }
 
     /// Правка пользовательских аргументов: любое отличие от пресета
     /// переключает стратегию на «Пользовательскую» (фикс бага 0.0.5 —
     /// выбор стратегии не должен сам себя переключать).
-    pub fn edit_custom_args(&self, text: &str) {
+    pub fn edit_custom_args(self: &Arc<Self>, text: &str) {
         let text: String = text.chars().take(crate::settings::MAX_CUSTOM_ARGS).collect();
-        {
+        let restart = {
             let mut inner = self.lock();
-            let current = strategies::strategy(&inner.settings.strategy);
-            if current.id != "custom" && text != current.args {
-                inner.settings.strategy = "custom".to_string();
+            let old_strategy = inner.settings.strategy.clone();
+            let old_custom = inner.settings.custom_args.clone();
+            let current = strategies::strategy(&old_strategy);
+            let new_strategy = if current.id != "custom" && text != current.args {
+                "custom".to_string()
+            } else {
+                old_strategy.clone()
+            };
+            let changed = old_strategy != new_strategy || old_custom != text;
+            if changed {
+                inner.settings.strategy = new_strategy;
+                inner.settings.custom_args = text;
+                inner.settings.save();
             }
-            inner.settings.custom_args = text;
-            inner.settings.save();
-        }
+            changed || inner.restart_retry
+        };
         self.push_state();
+        if restart {
+            self.request_strategy_restart();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -964,12 +1119,79 @@ mod tests {
     }
 
     #[test]
+    fn strategy_change_during_start_is_queued() {
+        let app = test_app();
+        app.lock().phase = Phase::Starting;
+        app.select_strategy("soft");
+        let inner = app.lock();
+        assert_eq!(inner.phase, Phase::Starting);
+        assert!(inner.restart_pending);
+        assert_eq!(inner.settings.strategy, "soft");
+    }
+
+    #[test]
     fn editing_preset_args_equal_keeps_strategy() {
         let app = test_app();
         app.select_strategy("auto");
         let preset = strategies::strategy("auto").args.to_string();
         app.edit_custom_args(&preset);
         assert_eq!(app.lock().settings.strategy, "auto", "та же строка — не правка");
+    }
+
+    #[test]
+    fn restart_retry_requires_a_saved_session() {
+        let app = test_app();
+        {
+            let mut inner = app.lock();
+            inner.phase = Phase::Starting;
+            inner.settings.session_active = false;
+            inner.root_active = false;
+            inner.engine = None;
+            inner.restart_retry = true;
+        }
+        app.restart_failed("test failure".into());
+        let inner = app.lock();
+        assert_eq!(inner.phase, Phase::Off);
+        assert!(!inner.restart_retry);
+    }
+
+    #[test]
+    fn same_strategy_and_same_args_can_queue_retry() {
+        let app = test_app();
+        {
+            let mut inner = app.lock();
+            inner.phase = Phase::Starting;
+            inner.restart_retry = true;
+            inner.settings.strategy = "soft".into();
+            inner.settings.custom_args = strategies::strategy("soft").args.to_string();
+        }
+        app.select_strategy("soft");
+        assert!(app.lock().restart_pending);
+
+        {
+            let mut inner = app.lock();
+            inner.restart_pending = false;
+            inner.restart_retry = true;
+            inner.settings.strategy = "custom".into();
+            inner.settings.custom_args = "--ttl 3".into();
+        }
+        app.edit_custom_args("--ttl 3");
+        assert!(app.lock().restart_pending);
+    }
+
+    #[test]
+    fn finish_stop_clears_restart_retry() {
+        let app = test_app();
+        {
+            let mut inner = app.lock();
+            inner.phase = Phase::On;
+            inner.root_active = false;
+            inner.engine = None;
+            inner.restart_retry = true;
+        }
+        app.finish_stop();
+        assert_eq!(app.lock().phase, Phase::Off);
+        assert!(!app.lock().restart_retry);
     }
 
     #[test]

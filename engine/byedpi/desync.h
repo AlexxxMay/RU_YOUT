@@ -25,9 +25,17 @@ int pre_desync(int sfd, struct desync_params *dp);
 
 int post_desync(int sfd, struct desync_params *dp);
 
+/* Restore queued fake bytes and socket options before a buffer is reused
+ * or its connection is closed. Returns -1 if an option/page could not be
+ * restored; callers must not continue sending on that connection. */
+int restore_state(struct eval *val);
+
 struct proto_info {
     char init, type;
     int host_len, host_pos;
+    int host_end_pos, host_mid_pos;
+    /* Parsed host, not necessarily contiguous in a multi-record TLS stream. */
+    char host[256];
 };
 
 static long gen_offset(long pos, int flag,

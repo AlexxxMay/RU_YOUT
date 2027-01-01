@@ -217,7 +217,7 @@ mod tests {
         std::env::set_var("RU_YOUT_CONFIG_DIR", &dir);
 
         let mut s = Settings::default();
-        s.strategy = "tspu-fake".to_string();
+        s.strategy = "baseline".to_string();
         s.proxy_port = 3128;
         s.dns_mode = "yandex".to_string();
         s.auto_connect = true;
@@ -242,6 +242,15 @@ mod tests {
         assert_eq!(s.dns_mode, "cloudflare");
         assert_eq!(s.custom_args, "x");
         assert!(!s.ipv4_only);
+    }
+
+    #[test]
+    fn removed_presets_fall_back_to_auto() {
+        for id in ["mts", "tspu", "tspu-fake", "packets", "max"] {
+            let value = Json::parse(&format!(r#"{{"strategy":"{}"}}"#, id)).unwrap();
+            let settings = Settings::from_json(&value);
+            assert_eq!(settings.strategy, "auto", "удалённый preset {}", id);
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@
 
 #include "desync.h"
 #include "packets.h"
+#include "request.h"
 
 
 static int set_timeout(int fd, unsigned int s)
@@ -212,6 +213,9 @@ static int reconnect(struct poolhd *pool, struct eval *val)
     }
     client->round_sent = 0;
     client->part_sent = 0;
+    client->fake_resume = 0;
+    client->desync_started = 0;
+    client->round_count = 1;
     
     if (connect_hook(pool, client, &val->addr, &on_connect)) {
         return -1;
@@ -225,16 +229,19 @@ static int reconnect(struct poolhd *pool, struct eval *val)
 static bool check_host(
         struct mphdr *hosts, const char *buffer, ssize_t n)
 {
-    char *host = 0;
-    int len;
-    if (!(len = parse_tls(buffer, n, &host))) {
-        len = parse_http(buffer, n, &host, 0);
+    char host[256];
+    int len = tls_client_hello_host(buffer, (size_t)n,
+        host, sizeof(host), 0, 0, 0);
+    const char *name = host;
+    if (!len) {
+        char *http_host = 0;
+        len = parse_http(buffer, n, &http_host, 0);
+        name = http_host;
     }
-    assert(len == 0 || host != 0);
-    if (len <= 0) {
+    if (len <= 0 || !name) {
         return 0;
     }
-    struct elem *v = mem_get(hosts, host, len);
+    struct elem *v = mem_get(hosts, name, len);
     return v && v->len <= len;
 }
 
@@ -436,7 +443,7 @@ static int on_response(struct poolhd *pool, struct eval *val,
     struct desync_params *dp = params.dp;
     
     char *req = val->pair->sq_buff->data;
-    ssize_t qn = val->pair->sq_buff->size;
+    ssize_t qn = val->pair->sq_buff->lock;
     
     val->pair->dp_mask |= val->pair->dp->bit;
     
@@ -522,12 +529,17 @@ static void save_hostname(struct eval *client, const char *buffer, ssize_t n)
     if (client->host) {
         return;
     }
-    char *host = 0;
-    int len = parse_tls(buffer, n, &host);
+    char tls_host[256];
+    int len = tls_client_hello_host(buffer, (size_t)n,
+        tls_host, sizeof(tls_host), 0, 0, 0);
+    const char *host = tls_host;
     if (!len) {
-        if (!(len = parse_http(buffer, n, &host, 0))) {
-            return;
-        }
+        char *http_host = 0;
+        len = parse_http(buffer, n, &http_host, 0);
+        host = http_host;
+    }
+    if (len <= 0 || !host) {
+        return;
     }
     if (!(client->host = malloc(len))) {
         return;
@@ -564,14 +576,63 @@ static struct desync_params *find_dp(struct eval *client,
 }
 
 
+static bool request_reasm_needed(void)
+{
+    for (struct desync_params *dp = params.dp; dp; dp = dp->next) {
+        if (dp->hosts || dp->proto || dp->parts_n || dp->tlsrec_n
+                || dp->fake_data.data || dp->fake_sni_count
+                || dp->fake_mod || dp->mod_http || dp->tlsminor_set) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
 static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
 {
-    if (!(val->buff = buff_pop(pool, params.bfsize))) {
+    if (!val->buff && !(val->buff = buff_pop(pool, params.bfsize))) {
         return -1;
     }
-    val->buff->lock = tcp_recv_hook(pool, val, val->buff);
-    if (val->buff->lock <= 0) {
+    bool reassembly = params.delay_conn || request_reasm_needed();
+    int status = client_request_status(val->buff->data,
+        (size_t)val->buff->lock);
+    /* A proxy CONNECT and its first payload may arrive in one recv().  The
+     * payload is already in val->buff; do not wait for another packet just
+     * because the proxy response has not been sent yet. */
+    if (status != REQUEST_WAIT || !reassembly || val->buff->lock >= 128 * 1024) {
+        return connect_hook(pool, val, &val->addr, &on_connect);
+    }
+
+    struct buffer *incoming = buff_pop(pool, params.bfsize);
+    if (!incoming) {
         return -1;
+    }
+    ssize_t n = tcp_recv_hook(pool, val, incoming);
+    if (n < 0) {
+        buff_push(pool, incoming);
+        return -1;
+    }
+    if (n == 0) {
+        buff_push(pool, incoming);
+        return 0;
+    }
+
+    size_t old_lock = (size_t)val->buff->lock;
+    if ((size_t)n > (size_t)-1 - old_lock
+            || buff_reserve(pool, &val->buff, old_lock + (size_t)n) < 0) {
+        buff_push(pool, incoming);
+        return -1;
+    }
+    memcpy(val->buff->data + old_lock, incoming->data, (size_t)n);
+    val->buff->lock = (ssize_t)(old_lock + (size_t)n);
+    /* Several recv() calls still belong to the first request round. */
+    val->round_count = 1;
+    buff_push(pool, incoming);
+
+    status = client_request_status(val->buff->data, (size_t)val->buff->lock);
+    if (status == REQUEST_WAIT && reassembly && val->buff->lock < 128 * 1024) {
+        return 0;
     }
     return connect_hook(pool, val, &val->addr, &on_connect);
 }
@@ -580,6 +641,47 @@ static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
 int connect_hook(struct poolhd *pool, struct eval *val, 
         const union sockaddr_u *dst, evcb_t next)
 {
+    bool local_request = val->flag != FLAG_CONN
+        && (params.mode & (MODE_SOCKS | MODE_HTTP | MODE_RAWTLS));
+    bool proxy_request = val->flag == FLAG_S4 || val->flag == FLAG_S5
+        || val->flag == FLAG_HTTP;
+    /* During reconnect pair still points to the old remote connection.  The
+     * proxy handshake was already answered, so only an initial request may
+     * send another CONNECT/SOCKS5 success response. */
+    bool first_proxy_buffer = proxy_request && val->buff
+        && !val->pair && val->cb != &recv_and_connect;
+    bool reassembly = params.delay_conn || request_reasm_needed();
+    bool proxy_buffer_wait = first_proxy_buffer && reassembly
+        && client_request_status(val->buff->data,
+            (size_t)val->buff->lock) == REQUEST_WAIT;
+    /* A host/proto group cannot be selected until the first request has
+     * been accumulated. Do this before find_dp(), which otherwise sees no
+     * buffer and can cache the wrong group.  A buffered payload after a
+     * proxy CONNECT also takes this path so its success response is sent
+     * before on_tunnel() writes the payload to the remote socket. */
+    if (local_request && val->cb != &recv_and_connect
+            && (first_proxy_buffer || (!val->buff && reassembly))) {
+        if (resp_error(val->fd, 0, val->flag) < 0) {
+            uniperror("send");
+            return -1;
+        }
+        val->addr = *dst;
+        if (first_proxy_buffer && !proxy_buffer_wait) {
+            /* A complete first payload is already buffered.  Waiting for
+             * another client read before create_conn() deadlocks: the client
+             * is waiting for the CONNECT response/TLS server, not sending
+             * more bytes.  create_conn() will install on_ignore() while the
+             * outbound connection is pending.  An incomplete payload still
+             * follows recv_and_connect() so host/proto selection can wait
+             * for the rest of the request. */
+            val->cb = &on_ignore;
+        }
+        else {
+            val->cb = &recv_and_connect;
+            return 0;
+        }
+    }
+
     if (!val->dp) {
         struct elem_i *e = cache_get(dst);
         if (e) {
@@ -594,16 +696,7 @@ int connect_hook(struct poolhd *pool, struct eval *val,
         return -1;
     }
     val->dp = dp;
-    
-    if ((dp->hosts || dp->proto) && !val->buff && params.delay_conn) {
-        if (resp_error(val->fd, 0, val->flag) < 0) {
-            uniperror("send");
-            return -1;
-        }
-        val->cb = &recv_and_connect;
-        val->addr = *dst;
-        return 0;
-    }
+
     if (dp->rst) {
         LOG(LOG_S, "drop connection (addr=%s)\n", straddr(*dst).s);
         return -1;
@@ -721,6 +814,30 @@ ssize_t tcp_send_hook(struct poolhd *pool,
 }
 
 
+/* Первые байты ответа нужны для диагностики: TLS alert begins with
+ * 15 03 ..., а повторный HTTP CONNECT response begins with "HTTP/1.1".
+ * Log only a fixed header, never the TLS payload or private URLs. */
+static void log_tls_recv_head(struct eval *val, const char *data, ssize_t n)
+{
+    if (params.debug < LOG_S || n <= 0 || !val->pair || !val->pair->mark)
+        return;
+    /* recv_count is incremented immediately before this hook.  Thus this is
+     * the first remote read of the TLS connection, not every data chunk. */
+    if (val->recv_count != n)
+        return;
+    size_t count = (size_t)n < 16 ? (size_t)n : 16;
+    char hex[33];
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < count; i++) {
+        unsigned char byte = (unsigned char)data[i];
+        hex[i * 2] = digits[byte >> 4];
+        hex[i * 2 + 1] = digits[byte & 15];
+    }
+    hex[count * 2] = 0;
+    LOG(LOG_S, "tls-recv: fd=%d, n=%zd, head=%s\n", val->fd, n, hex);
+}
+
+
 ssize_t tcp_recv_hook(struct poolhd *pool, 
         struct eval *val, struct buffer *buff)
 {
@@ -735,12 +852,16 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
         return handle_err(pool, val, get_e());
     }
     val->recv_count += n;
+    if (val->flag == FLAG_CONN)
+        log_tls_recv_head(val, buff->data, n);
     
     if (val->round_sent == 0) {
         val->round_count++;
         if (val->pair) {
             val->pair->round_sent = 0;
             val->pair->part_sent = 0;
+            val->pair->fake_resume = 0;
+            val->pair->desync_started = 0;
         }
     }
     if (val->flag == FLAG_CONN && !val->round_sent) {
@@ -779,14 +900,13 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
                 return -1;
             }
         }
-        val->sq_buff->lock += n;
-        
-        if ((size_t )val->sq_buff->lock >= val->sq_buff->size) {
-            free_first_req(pool, val);
+        size_t old_lock = (size_t)val->sq_buff->lock;
+        if ((size_t)n > (size_t)-1 - old_lock
+                || buff_reserve(pool, &val->sq_buff, old_lock + (size_t)n) < 0) {
+            return -1;
         }
-        else {
-            memcpy(val->sq_buff->data + val->sq_buff->lock - n, buff->data, n);
-        }
+        memcpy(val->sq_buff->data + old_lock, buff->data, (size_t)n);
+        val->sq_buff->lock = (ssize_t)(old_lock + (size_t)n);
     }
     return n;
 }

@@ -12,6 +12,7 @@
 #include "extend.h"
 #include "error.h"
 #include "packets.h"
+#include "request.h"
 
 #ifdef _WIN32
     #include <winsock2.h>
@@ -643,6 +644,23 @@ static int connect_target(
 }
 
 
+static size_t http_header_len(const char *buff, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (buff[i] != '\n') {
+            continue;
+        }
+        if (i + 1 < n && buff[i + 1] == '\n') {
+            return i + 2;
+        }
+        if (i + 2 < n && buff[i + 1] == '\r' && buff[i + 2] == '\n') {
+            return i + 3;
+        }
+    }
+    return 0;
+}
+
+
 static int http_get_addr(
         const char *buff, size_t n, union sockaddr_u *dst)
 {
@@ -668,9 +686,10 @@ static int http_get_addr(
 static int tls_get_addr(
         const char *buff, size_t n, union sockaddr_u *dst)
 {
-    char *host = 0;
-    int host_len = parse_tls(buff, n, &host);
-    
+    char host[256];
+    int host_len = tls_client_hello_host(buff, n,
+        host, sizeof(host), 0, 0, 0);
+
     if (host_len < 3 || host_len > 255) {
         return -1;
     }
@@ -1162,6 +1181,20 @@ static int save_buffer(struct poolhd *pool,
 }
 
 
+/* Keep bytes which arrived after a proxy header.  They belong to the first
+ * tunneled request, not to the CONNECT negotiation itself. */
+static int save_remaining(struct poolhd *pool, struct eval *val,
+        struct buffer *buff, size_t header_len, ssize_t n)
+{
+    if (!header_len || header_len >= (size_t)n) {
+        return 0;
+    }
+    size_t remaining = (size_t)n - header_len;
+    memmove(buff->data, buff->data + header_len, remaining);
+    return save_buffer(pool, val, buff, (ssize_t)remaining);
+}
+
+
 static int handle_s5(struct poolhd *pool, struct eval *val, 
             struct buffer *buff, ssize_t n, union sockaddr_u *dst)
 {
@@ -1182,6 +1215,9 @@ static int handle_s5(struct poolhd *pool, struct eval *val,
         case S_CMD_CONN:
             s5e = s5_get_addr(buff->data, n, dst, SOCK_STREAM);
             if (s5e >= 0) {
+                if (save_remaining(pool, val, buff, (size_t)s5e, n) < 0) {
+                    return -1;
+                }
                 return connect_hook(pool, val, dst, &on_connect);
             }
             break;
@@ -1234,6 +1270,10 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
         val->flag = FLAG_HTTP;
         
         error = http_get_addr(buff->data, n, &dst);
+        if (!error && save_remaining(pool, val, buff,
+                http_header_len(buff->data, (size_t)n), n) < 0) {
+            return -1;
+        }
     }
     else if ((params.mode & MODE_SHADOWSOCKS) && *buff->data <= S_ATP_I6) {
         int req_size = s5_get_addr(buff->data - 3, n + 3, &dst, SOCK_STREAM);

@@ -1,4 +1,5 @@
 #include "conev.h"
+#include "desync.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +85,10 @@ void del_event(struct poolhd *pool, struct eval *val)
     LOG(LOG_S, "close: fd=%d (pair=%d), recv: %zd, rounds: %d\n", 
         val->fd, val->pair ? val->pair->fd : -1, 
         val->recv_count, val->round_count);
+    /* restore_orig may point into val->buff or val->sq_buff.  Restore
+     * before returning either buffer to the pool, and before close(fd)
+     * drops the last socket reference to a spliced page. */
+    (void)restore_state(val);
     if (val->fd == -1) {
         return;
     }
@@ -100,12 +105,6 @@ void del_event(struct poolhd *pool, struct eval *val)
         buff_push(pool, val->sq_buff);
         val->sq_buff = 0;
     }
-    #ifndef _WIN32
-    if (val->restore_fake) {
-        munmap(val->restore_fake, val->restore_fake_len);
-        val->restore_fake = 0;
-    }
-    #endif
     if (val->host) {
         free(val->host);
         val->host = 0;
@@ -342,12 +341,17 @@ void loop_event(struct poolhd *pool)
 
 struct buffer *buff_pop(struct poolhd *pool, size_t size)
 {
-    struct buffer *buff = pool->root_buff;  
+    struct buffer **link = &pool->root_buff;
+    while (*link && (*link)->size < size) {
+        link = &(*link)->next;
+    }
+    struct buffer *buff = *link;
     if (buff) {
-        pool->root_buff = buff->next;
+        *link = buff->next;
+        buff->next = 0;
         pool->buff_count--;
     }
-    else {
+    if (!buff) {
         buff = malloc(sizeof(struct buffer) + size);
         if (!buff) {
             uniperror("malloc");
@@ -377,6 +381,31 @@ void buff_push(struct poolhd *pool, struct buffer *buff)
     
     pool->root_buff = buff;
     pool->buff_count++;
+}
+
+
+int buff_reserve(struct poolhd *pool, struct buffer **buff, size_t needed)
+{
+    if (!buff || !*buff) {
+        return -1;
+    }
+    struct buffer *old = *buff;
+    if (old->size >= needed) {
+        return 0;
+    }
+
+    struct buffer *next = buff_pop(pool, needed);
+    if (!next) {
+        return -1;
+    }
+    if (old->lock > 0) {
+        memcpy(next->data, old->data, (size_t)old->lock);
+    }
+    next->lock = old->lock;
+    next->offset = old->offset;
+    buff_push(pool, old);
+    *buff = next;
+    return 0;
 }
 
 

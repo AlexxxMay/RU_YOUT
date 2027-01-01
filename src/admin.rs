@@ -671,7 +671,7 @@ mod tests {
         s.dns_over_https = false;
         assert!(!needs_root(&s, &plain));
 
-        let fake = strategies::engine_args(2080, true, "mts", "");
+        let fake = strategies::engine_args(2080, true, "custom", "--fake 1+s --ttl 8");
         assert!(needs_root(&s, &fake), "fake требует raw-сокет → root");
     }
 
