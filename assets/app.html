@@ -7,25 +7,21 @@
 <title>RU_YOUT</title>
 <style>
   :root {
-    --bg: #f2f2f4;
-    --panel: #ffffff;
-    --text: #1c1c1e;
-    --secondary: #6e6e73;
-    --border: #d2d2d7;
-    --red: #d1292f;
-    --orange: #c76b1e;
-    --green: #1f9d4a;
-    --accent: #0a6cff;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #1c1c1e;
-      --panel: #2c2c2e;
-      --text: #f5f5f7;
-      --secondary: #98989d;
-      --border: #48484a;
-      --accent: #3f8dff;
-    }
+    /* Одна тёмно-фиолетовая палитра для светлой и тёмной системной темы. */
+    --bg: #160f2b;
+    --panel: #241738;
+    --panel-raised: #2d1d46;
+    --text: #f5f0ff;
+    --secondary: #b9a9d6;
+    --border: #4a3568;
+    --red: #e58aa8;
+    --orange: #e0a46e;
+    --green: #79c7b2;
+    --accent: #b9a0ff;
+    --power-off: #7654c8;
+    --power-starting: #9b7bd4;
+    --power-on: #4f9b8a;
+    --power-warn: #c47b9e;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
@@ -53,23 +49,33 @@
   .icon-btn:hover { background: rgba(128,128,128,.15); }
 
   /* ---------- Главный экран ---------- */
-  main { flex: 1; display: flex; flex-direction: column; justify-content: center;
-         padding: 0 22px; gap: 16px; }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center;
+         padding: 4px 22px 10px; gap: 18px; overflow-y: auto; }
+  .strategy-panel {
+    flex: 0 0 auto; padding: 13px 14px 12px; border: 1px solid var(--border);
+    border-radius: 14px; background: var(--panel);
+    box-shadow: 0 8px 24px rgba(5, 2, 18, .16);
+  }
+  .strategy-panel h2 {
+    margin-bottom: 9px; color: var(--secondary); font-size: 11px; font-weight: 600;
+    letter-spacing: .65px; text-transform: uppercase;
+  }
   #power {
-    height: 104px; border: none; border-radius: 20px; cursor: pointer;
+    flex: 0 0 auto; height: 104px; border: none; border-radius: 20px; cursor: pointer;
     font-size: 25px; font-weight: 700; color: #fff; letter-spacing: .5px;
-    transition: background .2s, box-shadow .2s, transform .05s;
+    transition: background .2s, box-shadow .2s, transform .05s, opacity .2s;
   }
   #power:active { transform: scale(.985); }
-  #power.off     { background: var(--red);    box-shadow: 0 8px 18px rgba(209,41,47,.35); }
-  #power.starting{ background: var(--orange); box-shadow: 0 8px 18px rgba(199,107,30,.35); cursor: default; }
-  #power.on      { background: var(--green);  box-shadow: 0 8px 18px rgba(31,157,74,.35); }
-  #power.warn    { background: var(--orange); box-shadow: 0 8px 18px rgba(199,107,30,.35); }
+  #power.off      { background: var(--power-off);      box-shadow: 0 8px 22px rgba(118,84,200,.32); }
+  #power.starting { background: var(--power-starting); box-shadow: 0 8px 22px rgba(155,123,212,.28); cursor: wait; opacity: .82; }
+  #power.on       { background: var(--power-on);       box-shadow: 0 8px 22px rgba(79,155,138,.30); }
+  #power.warn     { background: var(--power-warn);     box-shadow: 0 8px 22px rgba(196,123,158,.30); }
+  #power:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
-  .status-block { min-height: 76px; text-align: center; display: flex;
+  .status-block { flex: 0 0 auto; min-height: 76px; text-align: center; display: flex;
                   flex-direction: column; gap: 7px; padding: 0 6px; }
   #status { font-size: 13.5px; color: var(--secondary); line-height: 1.35; }
-  #warning { font-size: 12px; color: #c76b1e; line-height: 1.35; display: none; }
+  #warning { font-size: 12px; color: var(--orange); line-height: 1.35; display: none; }
   #error   { font-size: 12px; color: var(--red);   line-height: 1.35; display: none; }
 
   footer {
@@ -125,8 +131,9 @@
     -webkit-user-select: text; user-select: text;
   }
   .strategy-sub { font-size: 11.5px; color: var(--secondary); line-height: 1.4;
-                  margin-top: 6px; min-height: 16px; }
-  #strategy { width: 100%; }
+                  margin-top: 7px; min-height: 16px; }
+  #strategy { width: 100%; background: var(--panel-raised); padding: 8px 10px; }
+  #strategy option { color: var(--text); background: var(--panel-raised); }
 
   .info-line { font-size: 12px; color: var(--secondary); line-height: 1.5; }
   .info-line strong { color: var(--text); font-weight: 600; }
@@ -154,6 +161,11 @@
     <button class="icon-btn" id="gear" title="Настройки" aria-label="Настройки">⚙</button>
   </header>
   <main>
+    <section class="strategy-panel" aria-label="Стратегия обхода DPI">
+      <h2>Стратегия обхода DPI</h2>
+      <select id="strategy" aria-label="Выберите стратегию обхода"></select>
+      <div class="strategy-sub" id="strategy-sub"></div>
+    </section>
     <button id="power" class="off">ВКЛЮЧИТЬ</button>
     <div class="status-block">
       <div id="status">Обход DPI выключен</div>
@@ -174,12 +186,6 @@
     <button class="btn" id="settings-done">Готово</button>
   </div>
   <div class="scroll">
-    <div class="section">
-      <h3>Стратегия обхода DPI</h3>
-      <select id="strategy"></select>
-      <div class="strategy-sub" id="strategy-sub"></div>
-    </div>
-
     <div class="section">
       <h3>Соединение</h3>
       <div class="row">

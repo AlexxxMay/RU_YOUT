@@ -7,3 +7,9 @@ App/.build/
 *.xcodeproj
 xcuserdata/
 DerivedData/
+engine/byedpi/ciadpi
+engine/byedpi/ciadpi.exe
+engine/byedpi/*.o
+engine/byedpi/request_test
+__pycache__/
+*.pyc

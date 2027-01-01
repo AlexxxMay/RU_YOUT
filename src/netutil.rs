@@ -13,22 +13,44 @@ pub fn port_listening_timeout(port: u16, timeout: Duration) -> bool {
     matches!(TcpStream::connect_timeout(&addr, timeout), Ok(_))
 }
 
-/// Первая строка lsof для слушающего процесса порта (comm + pid + user).
-/// None — lsof недоступен или данных нет.
-pub fn port_owner(port: u16) -> Option<String> {
+/// Разбирает строку lsof, пропуская служебный заголовок. Раньше
+/// `port_owner` мог вернуть «COMMAND», поэтому настоящий владелец
+/// порта не распознавался как движок.
+fn lsof_data_line(text: &str) -> Option<&str> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("COMMAND"))
+}
+
+fn port_owner_with_protocol(port: u16, protocol: &str, listen_only: bool) -> Option<String> {
+    let mut args = vec!["-nP".to_string(), format!("-i{}:{}", protocol, port)];
+    if listen_only {
+        args.push(format!("-sTCP:LISTEN"));
+    }
     let out = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", &format!("-iTCP:{}", port), "-sTCP:LISTEN"])
+        .args(args)
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    Some(line.to_string())
+    lsof_data_line(&text).map(str::to_string)
 }
 
-/// PID слушателя порта (lsof -t).
+/// Строка lsof для слушающего TCP-процесса порта (comm + pid + user).
+/// None — lsof недоступен или данных нет.
+pub fn port_owner(port: u16) -> Option<String> {
+    port_owner_with_protocol(port, "TCP", true)
+}
+
+/// Строка lsof для процесса, слушающего UDP-порт. Нужна для проверки
+/// противоречия «bind :53 failed, но DNS на :53 отвечает».
+pub fn udp_port_owner(port: u16) -> Option<String> {
+    port_owner_with_protocol(port, "UDP", false)
+}
+
+/// PID слушателя TCP-порта.
 pub fn port_listener_pid(port: u16) -> Option<i32> {
     let out = std::process::Command::new("/usr/sbin/lsof")
         .args(["-nP", &format!("-iTCP:{}", port), "-sTCP:LISTEN", "-t"])
@@ -40,8 +62,8 @@ pub fn port_listener_pid(port: u16) -> Option<i32> {
     let text = String::from_utf8_lossy(&out.stdout);
     text.lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
-        .and_then(|l| l.parse::<i32>().ok())
+        .find(|line| !line.is_empty() && !line.starts_with("COMMAND"))
+        .and_then(|line| line.parse::<i32>().ok())
 }
 
 /// Строка lsof (comm + pid + user) похожа на наш движок.
@@ -316,6 +338,13 @@ mod tests {
         // lsof в тестовом окружении может отсутствовать — не паникуем.
         let _ = port_owner(1);
         let _ = port_listener_pid(1);
+    }
+
+    #[test]
+    fn lsof_parser_skips_header() {
+        let text = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nbyedpi 123 root 7u IPv4 456 0t0 LISTEN 127.0.0.1:2065\n";
+        assert!(lsof_data_line(text).unwrap().starts_with("byedpi 123 root"));
+        assert!(lsof_data_line("COMMAND PID USER\n").is_none());
     }
 
     #[test]

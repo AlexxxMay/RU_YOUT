@@ -88,9 +88,14 @@ struct part {
 };
 
 struct packet {
+     /* size — logical source/buffer length.  send_size — actual TCP fake
+      * payload after SNI resizing/removal.  alloc_size — size of the dynamic
+      * mmap/malloc allocation used for cleanup and restoration. */
      ssize_t size;
      char  *data;
      ssize_t off;
+     ssize_t alloc_size;
+     ssize_t send_size;
 };
 
 struct desync_params {

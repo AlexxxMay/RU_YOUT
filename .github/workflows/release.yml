@@ -64,6 +64,7 @@ jobs:
           export RU_YOUT_VERSION="$VERSION"
           run_checked cargo test --locked
           run_checked ./scripts/build_app.sh
+          run_checked python3 scripts/check_strategy_presets.py build/engine/byedpi
           run_checked ./scripts/package.sh
           # Интерфейс: окно поднимается, мост JS↔Rust отвечает, приложение
           # останавливается штатно (код 0).
@@ -72,6 +73,7 @@ jobs:
           trap 'rm -rf "$CHECK_DIR"' EXIT
           ditto -x -k "dist/RU_YOUT-$VERSION-macos-universal.zip" "$CHECK_DIR"
           run_checked python3 scripts/smoke_proxy.py "$CHECK_DIR/RU_YOUT.app/Contents/Resources/bin/byedpi"
+          run_checked python3 scripts/smoke_fragmented.py "$CHECK_DIR/RU_YOUT.app/Contents/Resources/bin/byedpi"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -103,7 +105,7 @@ jobs:
           BASE="RU_YOUT-$VERSION-macos-universal"
           FILES=("$BASE.dmg" "$BASE.dmg.sha256" "$BASE.zip" "$BASE.zip.sha256")
           SRC=""
-          for runner in macos-15-intel macos-26-intel; do
+          for runner in macos-26-intel; do
             d="artifacts/dist-$runner"
             if (cd "$d" && shasum -a 256 -c "$BASE.dmg.sha256" "$BASE.zip.sha256") \
                 && [ -f "$d/$BASE.dmg" ] && [ -f "$d/$BASE.zip" ]; then
@@ -124,7 +126,7 @@ jobs:
             echo
             echo "- Коммит: \`$GITHUB_SHA\`"
             echo "- Раннер: \`${SRC#artifacts/dist-}\` ([журнал CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID))"
-            echo "- Проверены Rust-тесты, обе архитектуры, минимальная версия Mach-O, подпись распакованного приложения, монтирование DMG, smoke интерфейса (окно + мост JS↔Rust) и локальный HTTPS через CONNECT и SOCKS5 из упакованной сборки."
+            echo "- Проверены Rust-тесты, обе архитектуры, минимальная версия Mach-O, подпись распакованного приложения, монтирование DMG, smoke интерфейса (окно + мост JS↔Rust), локальный HTTPS через CONNECT и SOCKS5, а также fragmented/multi-record TLS и HTTP из упакованной сборки."
             echo "- Воспроизведение YouTube в сети конкретного провайдера и запуск на Big Sur не проверялись."
             echo
             echo "### SHA256"

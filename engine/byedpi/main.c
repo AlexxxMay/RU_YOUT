@@ -35,14 +35,14 @@ ASSERT(sizeof(struct in_addr) == 4)
 ASSERT(sizeof(struct in6_addr) == 16)
 
 
-struct packet fake_tls = { 
-    sizeof(tls_data), tls_data, 0,
+struct packet fake_tls = {
+    .size = sizeof(tls_data), .data = tls_data,
 },
-fake_http = { 
-    sizeof(http_data), http_data, 0,
+fake_http = {
+    .size = sizeof(http_data), .data = http_data,
 },
-fake_udp = { 
-    sizeof(udp_data), udp_data, 0,
+fake_udp = {
+    .size = sizeof(udp_data), .data = udp_data,
 };
 
 
